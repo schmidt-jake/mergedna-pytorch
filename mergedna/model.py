@@ -23,6 +23,7 @@ class MergeDNA(torch.nn.Module):
         *,
         pos_emb: torch.nn.Module | None = None,
         head: torch.nn.Module | None = None,
+        r_align: int = 1,
     ):
         """Initialize the MergeDNA hierarchical autoencoder.
 
@@ -33,6 +34,10 @@ class MergeDNA(torch.nn.Module):
         `head`: Module mapping `(*, S, D) → (*, S, V)` output logits. Defaults to
         `TiedEmbeddingHead(embedder)` which reuses the embedder weight (`z @ embedder.weight.T`).
         Pass an explicit `nn.Linear(D, V)` to learn independent output parameters instead.
+
+        `r_align`: rounds each local-encoder layer's reduction count down to a multiple of this
+        value. Defaults to 1 (no alignment). Set to the local encoder's window size when its
+        attention is block-local — `BlockLocalSelfAttention` requires `S % window_size == 0`.
         """
         super().__init__()
         self.embedder = embedder
@@ -42,6 +47,7 @@ class MergeDNA(torch.nn.Module):
         self.latent_encoder = latent_encoder
         self.latent_decoder = latent_decoder
         self.local_decoder = local_decoder
+        self.r_align = r_align
         # Learnable [MASK] embedding for AMTM. Kept separate from the base vocabulary so the
         # default tied head emits A/C/G/T logits only.
         d_model = embedder.embedding_dim
@@ -74,9 +80,9 @@ class MergeDNA(torch.nn.Module):
         n = z.size(-2)
         r_schedule: list[int] | None = None
         if local_merge:
-            target_l = sampling.sample_compression_target_l(n, device=z.device)
+            target_l = sampling.sample_compression_target_l(n, align=self.r_align, device=z.device)
             num_local_layers = len(getattr(self.local_encoder, "layers", []))
-            r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers)
+            r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers, align=self.r_align)
         # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
         z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge, r_schedule=r_schedule)
         z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=latent_merge)
@@ -143,8 +149,8 @@ class MergeDNA(torch.nn.Module):
         """
         n = z_embedded.size(-2)
         num_local_layers = len(getattr(self.local_encoder, "layers", []))
-        target_l = sampling.sample_compression_target_l(n, device=z_embedded.device)
-        r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers)
+        target_l = sampling.sample_compression_target_l(n, align=self.r_align, device=z_embedded.device)
+        r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers, align=self.r_align)
         z_after_local, local_sms, counts_at_L = self.local_encoder(z_embedded, merge_tokens=True, r_schedule=r_schedule)
         z_after_latent, latent_sms, _ = self.latent_encoder(z_after_local, counts=counts_at_L, merge_tokens=False)
         logits = self._decode(z_after_latent, local_sms, latent_sms)

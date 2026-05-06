@@ -11,8 +11,9 @@
 - what are the various loss terms?
 - should loss terms be balanced more robustly?
 - does the paper really do 3 forward passes end-to-end per step, or is it referring to the separate forwards of each submodule?
-- is proportional_sdpa used for every attention op?
+- is proportional_sdpa used for every attention op, or just in the latent encoder and decoder?
 - is the loss next-token prediction or masked token prediction? the use of causal attention would imply the former...
+- how are sequences handled when not a multiple of window_size? Padding?
 
 ## Extending ideas
 

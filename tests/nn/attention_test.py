@@ -2,34 +2,7 @@
 
 import pytest
 import torch
-from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, block_local_attn_mask
-
-# ---------- block_local_attn_mask ----------
-
-
-class TestBlockLocalMask:
-    @pytest.mark.parametrize("seq_len,window", [(8, 4), (16, 4), (15, 4), (12, 8)])
-    def test_block_structure(self, device, seq_len, window):
-        m = block_local_attn_mask(seq_len, window, device=device)
-        assert m.shape == (seq_len, seq_len)
-        assert m.dtype == torch.bool
-        # Diagonal is always True (a token attends to itself).
-        assert m.diag().all()
-        # Off-diagonal entries: True iff same window.
-        for i in range(seq_len):
-            for j in range(seq_len):
-                expected = (i // window) == (j // window)
-                assert bool(m[i, j]) == expected, f"mask[{i},{j}] mismatch (window={window})"
-
-    def test_lru_cache_returns_same_tensor(self, device):
-        a = block_local_attn_mask(8, 4, device=device)
-        b = block_local_attn_mask(8, 4, device=device)
-        assert a is b  # cached
-
-    def test_dtype_param(self, device):
-        m = block_local_attn_mask(8, 4, device=device, dtype=torch.float32)
-        assert m.dtype == torch.float32
-
+from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention
 
 # ---------- BlockLocalSelfAttention wrapper ----------
 
@@ -72,13 +45,19 @@ class TestBlockLocalSelfAttention:
         assert not torch.allclose(out_baseline[0, 0:4], out_perturbed[0, 0:4])
 
     def test_handles_varying_seq_len(self, device):
-        # Same module called twice with different S — the cached helper must accommodate.
+        # Same module called twice with different S — both must be divisible by window_size.
         D, W = 4, 4
         attn = BlockLocalSelfAttention(_make_mhsa(D, device=device), window_size=W).to(device)
         out1 = attn(torch.randn(1, 8, D, device=device))
         out2 = attn(torch.randn(1, 16, D, device=device))
         assert out1.shape == (1, 8, D)
         assert out2.shape == (1, 16, D)
+
+    def test_raises_on_non_divisible_seq_len(self, device):
+        D, W = 4, 4
+        attn = BlockLocalSelfAttention(_make_mhsa(D, device=device), window_size=W).to(device)
+        with pytest.raises(ValueError, match="divisible by window_size"):
+            attn(torch.randn(1, 7, D, device=device))
 
     def test_amp_autocast(self, device, autocast_dtypes, subtests):
         D, S, W = 4, 8, 4

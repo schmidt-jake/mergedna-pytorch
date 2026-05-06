@@ -36,21 +36,19 @@ class TransformerEncoderLayer(torch.nn.Module):
         # Peek at `counts` (threaded by TransformerEncoder for proportional attention) and reuse it
         # as the per-input-token weights for the size-weighted merge — matches ToMe's combine rule
         # (ToMe https://arxiv.org/pdf/2210.09461 §2 "Token sizes"). When `counts` isn't provided,
-        # weighted_mean with sizes=None
-        # defaults to ones, equivalent to plain mean.
+        # weighted_mean with sizes=None defaults to ones, equivalent to plain mean.
         sizes = attn_kwargs.get("counts")  # (*B, S) or None
         x = x + self.attention(x, **attn_kwargs)
-        if merge_tokens:
-            # `merger_r` lets the parent encoder pick a per-layer reduction count from a global
-            # L target; it's forwarded only when set so mergers without an `r=` kwarg remain
-            # unaffected.
+        # Skip merging when this layer's scheduled reduction is zero — keeps downstream
+        # block-local attention's `S % W == 0` invariant intact when the global L target
+        # concentrates the budget on a subset of layers.
+        skip_merge = not merge_tokens or merger_r == 0
+        if skip_merge:
+            source_matrix = None
+        else:
             merger_kwargs = {"r": merger_r} if merger_r is not None else {}
             source_matrix = self.token_merger(self.merge_proj(x), **merger_kwargs)  # (*B, L, S)
             x = merge.merge(x, source_matrix, sizes=sizes, reduce="weighted_mean")  # (*B, L, D)
-        else:
-            # No merging: return None so downstream merge / unmerge can short-circuit instead of
-            # materialising a `(*B, S, S)` identity matrix per layer (matters at N≈4096).
-            source_matrix = None
         x = x + self.mlp(x)
         return x, source_matrix
 

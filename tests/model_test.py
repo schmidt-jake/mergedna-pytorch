@@ -138,6 +138,8 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
             ),
             num_layers=2,
         ),
+        # Block-local attention requires per-layer L to stay a multiple of window_size.
+        r_align=_LOCAL_WINDOW_SIZE,
     )
 
 

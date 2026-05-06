@@ -1,4 +1,3 @@
-import functools
 import inspect
 import math
 from collections.abc import Callable
@@ -16,33 +15,20 @@ _BUILTIN_ATTN_PARAMS: dict = {
 }
 
 
-@functools.lru_cache(maxsize=128)
-def block_local_attn_mask(
-    seq_len: int,
-    window_size: int,
-    *,
-    device: torch.device,
-    dtype: torch.dtype = torch.bool,
-) -> torch.Tensor:
-    """Block-local attention mask: True where positions `i` and `j` share a window.
-
-    Returns a `(seq_len, seq_len)` bool tensor. Position `i` may attend to position `j` iff
-    `i // window_size == j // window_size`. Trailing tokens in a partial last window can only
-    attend to each other. The mask is `lru_cache`-keyed on `(seq_len, window_size, device,
-    dtype)`, so threading it through every layer of a stacked module is free after the first
-    call. Used by the local encoder/decoder per MergeDNA (https://arxiv.org/pdf/2511.14806 §3).
-    """
-    idx = torch.arange(seq_len, device=device)
-    return ((idx.unsqueeze(-1) // window_size) == (idx.unsqueeze(0) // window_size)).to(dtype)
-
-
 class BlockLocalSelfAttention(torch.nn.Module):
-    """Wraps a self-attention module so each call builds a window-local `attn_mask`.
+    """Wraps a self-attention module to attend within non-overlapping windows of size W.
 
-    Composition over inheritance. The wrapped attention must accept `attn_mask` (the standard
-    SDPA path); other kwargs (e.g. `counts` for `proportional_sdpa`) pass through untouched.
-    Sequence length can vary across calls (variable-rate compression), and the cached mask helper
-    covers that.
+    Reshape-based: each window becomes its own batch element via
+    `x.unflatten(-2, (-1, window_size))` → `(B..., num_windows, W, D)`, flattened to
+    `(B... * num_windows, W, D)` so the wrapped attention runs ordinary length-W self-attention
+    per window. No attention mask required, and compute is O(S·W) instead of the O(S²) a
+    block-diagonal-mask path would incur.
+
+    Composition over inheritance. Other kwargs (e.g. `counts` for `proportional_sdpa`) pass
+    through after a matching reshape so per-token side-channels stay aligned with the windowed
+    sequence. Trailing partial windows are not supported — sequence length must be divisible by
+    `window_size` (callers using variable-rate compression should size their merger schedule so
+    the post-merge length stays a multiple of W).
     """
 
     def __init__(self, attention: torch.nn.Module, window_size: int) -> None:
@@ -51,12 +37,24 @@ class BlockLocalSelfAttention(torch.nn.Module):
         self.window_size = window_size
 
     def forward(self, x: torch.Tensor, **attn_kwargs) -> torch.Tensor:
-        seq_len = x.size(-2)
-        attn_kwargs.setdefault(
-            "attn_mask",
-            block_local_attn_mask(seq_len, self.window_size, device=x.device, dtype=torch.bool),
-        )
-        return self.attention(x, **attn_kwargs)
+        *B, S, _ = x.shape
+        W = self.window_size
+        if S % W != 0:
+            raise ValueError(f"sequence length {S} must be divisible by window_size {W}")
+        # (B..., S, D) -> (B..., num_windows, W, D) -> ((B...)*num_windows, W, D).
+        x_win = x.unflatten(-2, (-1, W))
+        x_flat = x_win.flatten(0, -3)  # collapse (B..., num_windows) into a single batch axis
+        # Reshape any per-token kwargs (e.g. `counts`: (B..., S)) the same way so positional
+        # alignment is preserved per-window. Side-channel kwargs the wrapped attention can't
+        # consume are dropped by `MultiHeadSelfAttention` already.
+        flat_kwargs = {}
+        for key, value in attn_kwargs.items():
+            if isinstance(value, torch.Tensor) and value.dim() >= 1 and value.size(-1) == S:
+                flat_kwargs[key] = value.unflatten(-1, (-1, W)).flatten(0, -2)
+            else:
+                flat_kwargs[key] = value
+        out_flat = self.attention(x_flat, **flat_kwargs)  # ((B...)*num_windows, W, D)
+        return out_flat.unflatten(0, (*B, S // W)).flatten(-3, -2)  # back to (B..., S, D)
 
 
 def proportional_sdpa(

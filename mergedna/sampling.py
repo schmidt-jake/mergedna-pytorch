@@ -16,44 +16,64 @@ in isolation (Monte Carlo / chi-square distribution checks) and reused across th
 import torch
 
 
-def sample_compression_target_l(n: int, *, sigma_frac: float = 0.05, device: torch.device | None = None) -> int:
+def sample_compression_target_l(
+    n: int,
+    *,
+    sigma_frac: float = 0.05,
+    align: int = 1,
+    device: torch.device | None = None,
+) -> int:
     """Sample a target post-local-encoder length L from `Normal(n/2, sigma_frac·n)`.
 
     Result is clipped to `[round(0.4·n), round(0.6·n)]` and rounded to int. With the default
     `sigma_frac = 0.05`, ~95% of mass already falls inside the clip range, so the clip mostly
     serves as a safety bound for the tails.
+
+    `align` rounds the result down to a multiple of `align` (default 1, no rounding). Useful
+    when downstream block-local attention needs L to be a multiple of `window_size`.
     """
     mean = n / 2.0
     std = sigma_frac * n
     sample = float(torch.normal(mean=mean, std=std, size=(), device=device).item())
-    return int(round(max(0.4 * n, min(0.6 * n, sample))))
+    target = int(round(max(0.4 * n, min(0.6 * n, sample))))
+    if align > 1:
+        target = (target // align) * align
+    return target
 
 
-def uniform_r_schedule(n: int, target_l: int, *, num_layers: int) -> list[int]:
+def uniform_r_schedule(n: int, target_l: int, *, num_layers: int, align: int = 1) -> list[int]:
     """Distribute `n − target_l` reductions across `num_layers` with overflow carry-forward.
 
-    The MergeDNA paper (https://arxiv.org/pdf/2511.14806 §3.2) pins overall `N → N/2` but
-    doesn't specify the
-    per-layer schedule. Default to uniform: `r_l = (n − target_l) / num_layers`. If a layer's
-    intended `r_l` would consume more than the surviving sequence allows, clamp it to
-    `current_seq_len − 1` (always leave at least one token) and **carry the surplus to the next
-    layer**. The cumulative L hits `target_l` exactly when the budget fits, and degrades
-    gracefully (closest reachable L) when it doesn't.
+    Default to uniform: `r_l = (n − target_l) / num_layers`. If a layer's intended `r_l` would
+    consume more than the surviving sequence allows, clamp it to `current_seq_len − 1` (always
+    leave at least one token) and **carry the surplus to the next layer**. The cumulative L hits
+    `target_l` exactly when the budget fits, and degrades gracefully when it doesn't.
+
+    `align` rounds each per-layer `r_l` down to a multiple of `align` (default 1, no rounding).
+    Surplus from the rounding rolls forward exactly like the clamp surplus. Useful when each
+    layer's output length must stay a multiple of `align` (e.g. for downstream block-local
+    attention).
     """
     if num_layers <= 0:
         raise ValueError(f"{num_layers=} must be ≥ 1")
+    if align < 1:
+        raise ValueError(f"{align=} must be ≥ 1")
     total_r = max(0, n - target_l)
     base = total_r // num_layers
     rem = total_r - base * num_layers  # 0 ≤ rem < num_layers
     schedule: list[int] = []
     current_seq_len = n
-    carry = rem  # extra reductions piled on the first layer; will roll forward if it doesn't fit.
+    carry = rem
     for _ in range(num_layers):
         wanted = base + carry
-        max_allowed = max(0, current_seq_len - 1)  # always leave ≥ 1 token
+        max_allowed = max(0, current_seq_len - 1)
+        if align > 1:
+            wanted = (wanted // align) * align  # round down to multiple of `align`
         actual = min(wanted, max_allowed)
+        if align > 1:
+            actual = (actual // align) * align  # ensure clamp respects alignment
         schedule.append(actual)
-        carry = wanted - actual  # surplus rolls into the next layer
+        carry = (base + carry) - actual  # surplus rolls into the next layer
         current_seq_len -= actual
     return schedule
 
