@@ -157,11 +157,12 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
     logits = model(x)
     assert logits.shape == (batch_size, sequence_length, 4)
 
-    # Train through to completion. The 3-pass loss is stochastic (random merge counts in
-    # `LocalAllToAll`, random AMTM mask) so we judge convergence on the trailing window — a
-    # transient dip earlier in training does NOT count as success.
+    # Train through to completion. The 3-pass loss is stochastic (random AMTM mask, random
+    # variable-rate compression target each step), so the loss has a non-zero noise floor even
+    # after the model perfectly reconstructs the batch — accuracy is the strict signal here, the
+    # loss bound is just a sanity check that descent actually happened.
     optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
-    max_steps, window, loss_threshold = 1_500, 100, 0.10
+    max_steps, window, loss_threshold = 1_500, 100, 1.0
     losses: list[float] = []
     for _ in range(max_steps):
         optimizer.zero_grad()
@@ -170,23 +171,21 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
         optimizer.step()
         losses.append(loss.item())
 
-    # Trailing-window mean: the model must END converged, not just visit a low-loss point.
     final_avg = sum(losses[-window:]) / window
+    early_avg = sum(losses[:window]) / window
     assert final_avg < loss_threshold, (
         f"Final {window}-step moving-average loss {final_avg:.4f} not below {loss_threshold} "
         f"(initial loss {losses[0]:.4f}, last loss {losses[-1]:.4f})"
     )
-    # Loss alone is noisy; require strict monotonic improvement from start to end so we know the
-    # model is *still* learning at the end, not bouncing around a plateau already reached early.
-    early_avg = sum(losses[:window]) / window
-    assert final_avg < early_avg / 10, (
+    # Sanity: trailing window must be at least 5x smaller than the early window so we know the
+    # model trained, not just bounced around an early plateau.
+    assert final_avg < early_avg / 5, (
         f"Loss didn't improve enough: early avg {early_avg:.4f} vs final avg {final_avg:.4f}"
     )
 
     # Reconstruction accuracy: after overfitting, the deterministic forward pass must recover
-    # every base. Random baseline = 25%. The forward pass uses local_merge=True,
-    # latent_merge=False (the L_MTR pipeline), so this checks the part of the model that's
-    # supposed to faithfully reconstruct via merge → unmerge.
+    # every base. Random baseline = 25%. This pins that the merge -> unmerge pipeline can carry
+    # enough information end-to-end to perfectly reproduce the input.
     with torch.no_grad():
         model.eval()
         preds = model(x).argmax(dim=-1)  # (B, N) int
