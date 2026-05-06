@@ -184,7 +184,11 @@ class MergeDNA(torch.nn.Module):
         n = x.size(-1)
         k = max(1, round(mask_ratio * n))
         mask_n = self._sample_amtm_mask(local_sms, latent_sms, k=k)  # (B, N) bool
-        logits = self.forward(x, local_merge=False, latent_merge=False, mask=mask_n)
+        # Paper requires the *non-merging E_ψ* network on the masked input — i.e. only the
+        # AMTM-specific global ToMe in E_ψ is disabled; local merging stays on so the masked
+        # forward goes through the same content pipeline as passes 1-2 (`papers/MergeDNA_notes.md:192`).
+        # `_encode` samples a fresh target_L for pass 3 (design doc §5, "sampling a fresh target_L").
+        logits = self.forward(x, local_merge=True, latent_merge=False, mask=mask_n)
         return F.cross_entropy(logits[mask_n], targets[mask_n])
 
     def compute_loss(
