@@ -65,27 +65,24 @@ class MergeDNA(torch.nn.Module):
         return z
 
     def _encode(
-        self, z: torch.Tensor, *, local_merge: bool, latent_merge: bool
+        self, z: torch.Tensor
     ) -> tuple[torch.Tensor, list[torch.Tensor | None], list[torch.Tensor | None], torch.Tensor]:
-        """Encode `z`, threading proportional-attention `counts` from local to latent encoder.
+        """Encode `z` through the local + latent encoders (no global merging in the latent step).
 
         Returns `(z, local_sms, latent_sms, counts)` where `counts` is the cumulative per-token
         size at the latent encoder's output — needed to chain into the decoder so proportional
-        attention stays calibrated past module boundaries.
+        attention stays calibrated past module boundaries. The local encoder always merges; the
+        latent encoder runs without merging here (its global ToMe step is invoked separately by
+        `latent_mtr_pass` for the AMTM pre-training device).
         """
         # Sample a target post-local-encoder length L per the MergeDNA paper's Gaussian-on-N/2
-        # rule (https://arxiv.org/pdf/2511.14806 §3.2) and split into a uniform per-layer
-        # schedule. Only applied when local merging is on; the latent encoder still uses its
-        # merger's default policy.
+        # rule (https://arxiv.org/pdf/2511.14806 §3.2) and split into a uniform per-layer schedule.
         n = z.size(-2)
-        r_schedule: list[int] | None = None
-        if local_merge:
-            target_l = sampling.sample_compression_target_l(n, align=self.r_align, device=z.device)
-            num_local_layers = len(getattr(self.local_encoder, "layers", []))
-            r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers, align=self.r_align)
-        # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
-        z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge, r_schedule=r_schedule)
-        z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=latent_merge)
+        target_l = sampling.sample_compression_target_l(n, align=self.r_align, device=z.device)
+        num_local_layers = len(getattr(self.local_encoder, "layers", []))
+        r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers, align=self.r_align)
+        z, local_sms, counts = self.local_encoder(z, merge_tokens=True, r_schedule=r_schedule)
+        z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=False)
         return z, local_sms, latent_sms, counts
 
     def _decode(
@@ -115,28 +112,22 @@ class MergeDNA(torch.nn.Module):
         z = self.local_decoder(z, source_matrix=S_local, counts=counts_at_L)
         return self.head(z)  # (B, N, V)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        local_merge: bool = True,
-        latent_merge: bool = False,
-        mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # x: (B, N) int -> logits: (B, N, V).
+    def forward(self, x: torch.Tensor, *, mask: torch.Tensor | None = None) -> torch.Tensor:
+        # x: (B, N) int -> logits: (B, N, V). The full inference pipeline: embed (with optional
+        # AMTM mask substitution), local + latent encoders, latent + local decoders, head.
         z = self._embed(x, mask)
-        z, local_sms, latent_sms, _ = self._encode(z, local_merge=local_merge, latent_merge=latent_merge)
+        z, local_sms, latent_sms, _ = self._encode(z)
         return self._decode(z, local_sms, latent_sms)
 
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Inference API: embed + run local + latent (no merging) → `(z'_L, S_local)`.
+        """Inference API: embed + run local + latent encoders → `(z'_L, S_local)`.
 
         `z'_L` is the latent encoder's output at length L. `S_local` is the cumulative source
         matrix mapping L back to the original N positions. Use this for downstream tasks
         (fine-tuning, classification, embedding extraction).
         """
         z = self._embed(x)
-        z_L_post_latent, local_sms, _latent_sms, _counts = self._encode(z, local_merge=True, latent_merge=False)
+        z_L_post_latent, local_sms, _latent_sms, _counts = self._encode(z)
         return z_L_post_latent, merge_ops.compose(local_sms)
 
     def mtr_pass(
@@ -186,18 +177,16 @@ class MergeDNA(torch.nn.Module):
         """Run pass 3: L_AMTM.
 
         Builds the 1/g-weighted mask from pass-2 source matrices, re-runs the pipeline on the
-        masked input, returns CE on masked positions only.
+        masked input, returns CE on masked positions only. The masked forward goes through the
+        same content pipeline as passes 1-2 (MergeDNA https://arxiv.org/pdf/2511.14806 §3.3 —
+        only the AMTM-specific global ToMe in E_ψ is disabled, which `_encode` already does by
+        default).
         """
         targets = x.long()
         n = x.size(-1)
         k = max(1, round(mask_ratio * n))
         mask_n = self._sample_amtm_mask(local_sms, latent_sms, k=k)  # (B, N) bool
-        # Paper requires the *non-merging E_ψ* network on the masked input — i.e. only the
-        # AMTM-specific global ToMe in E_ψ is disabled; local merging stays on so the masked
-        # forward goes through the same content pipeline as passes 1-2 (MergeDNA
-        # https://arxiv.org/pdf/2511.14806 §3.3 "Adaptive Masked Token Modeling").
-        # `_encode` samples a fresh target_L for pass 3 (design doc §5, "sampling a fresh target_L").
-        logits = self.forward(x, local_merge=True, latent_merge=False, mask=mask_n)
+        logits = self.forward(x, mask=mask_n)
         return F.cross_entropy(logits[mask_n], targets[mask_n])
 
     def compute_loss(

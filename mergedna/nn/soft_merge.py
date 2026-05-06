@@ -147,7 +147,6 @@ class LocalSoftSTE:
     def __init__(
         self,
         window_size: int,
-        r_dist: torch.distributions.Distribution | None = None,
         tau: float = 0.1,
         prescale: float = 0.1,
         metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
@@ -156,14 +155,9 @@ class LocalSoftSTE:
         self.tau = tau
         self.prescale = prescale
         self.metric = metric
-        self._hard = LocalAllToAll(window_size=window_size, r_dist=r_dist, metric=metric)
+        self._hard = LocalAllToAll(window_size=window_size, metric=metric)
 
-    def __call__(
-        self,
-        x: torch.Tensor,  # (..., S, D)
-        *,
-        r: int | None = None,
-    ) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, r: int) -> torch.Tensor:
         hard_sm = self._hard(x, r=r)  # (..., L, S) bool
 
         # Soft adjacency: per-window alternating partition. A = within-window even positions,

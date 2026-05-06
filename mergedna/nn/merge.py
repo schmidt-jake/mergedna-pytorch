@@ -209,42 +209,43 @@ def _topk_merge_source_matrix_from_pairs(
 
 
 class AllToAll:
+    """Top-r merge over all `i > j` pairs of the input sequence.
+
+    Caller supplies `r` per call; the merger scores every pair, picks the r with highest
+    similarity, and produces a `(*B, S - r, S)` boolean source matrix.
+    """
+
     def __init__(
         self,
-        r_dist: torch.distributions.Distribution | None = None,
         metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
         self.metric = metric
-        self.r_dist = r_dist
 
-    def __call__(
-        self,
-        x: torch.Tensor,  # (..., N, D)
-        *,
-        r: int | None = None,
-    ) -> torch.Tensor:
-        N = x.size(-2)
-        i, j = torch.tril_indices(N, N, offset=-1, device=x.device, dtype=torch.long)  # J = N * (N - 1) // 2
+    def __call__(self, x: torch.Tensor, *, r: int) -> torch.Tensor:
+        n = x.size(-2)
+        i, j = torch.tril_indices(n, n, offset=-1, device=x.device, dtype=torch.long)  # J = n*(n-1)/2
         scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J)
-        if r is None:
-            if self.r_dist is None:
-                raise ValueError("AllToAll requires either an `r_dist` at construction or `r=` at call time")
-            r = max(1, min(N - 1, int(self.r_dist.sample().item() * N)))
-        else:
-            r = max(1, min(N - 1, r))
-        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=N)
+        r = max(1, min(n - 1, r))
+        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=n)
 
 
 class LocalAllToAll:
+    """Top-r merge restricted to within-window pairs.
+
+    Caller supplies `r` per call. The merger enumerates `(i, j)` pairs with `i > j` only inside
+    each non-overlapping window of size `window_size`, scores them, and picks the r with highest
+    similarity. Trailing tokens in a partial last window stay as singletons (they have no
+    within-window pair candidates), so the algorithm stays valid when stacked layers produce
+    intermediate lengths that aren't multiples of `window_size` under variable-rate compression.
+    """
+
     def __init__(
         self,
         window_size: int,
-        r_dist: torch.distributions.Distribution | None = None,
         metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
         self.metric = metric
         self.window_size = window_size
-        self.r_dist = r_dist
 
     @staticmethod
     @functools.lru_cache(maxsize=64)
@@ -252,38 +253,20 @@ class LocalAllToAll:
         num_windows: int, window_size: int, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Per-window (i, j) tril pair list, then offset by each window's base index. Avoids the
-        # O(S²) full tril allocation in the original implementation — we go straight to the
-        # O(S·W) candidate set used by the paper's local-window merge primitive.
+        # O(S²) full tril allocation of a naive implementation — go straight to the O(S·W)
+        # candidate set used by the paper's local-window merge primitive.
         i_win, j_win = torch.tril_indices(window_size, window_size, offset=-1, device=device, dtype=torch.long)
-        # P_w = window_size * (window_size - 1) // 2 pairs per window.
         offsets = (torch.arange(num_windows, device=device, dtype=torch.long) * window_size).unsqueeze(-1)
         i = (i_win.unsqueeze(0) + offsets).flatten()  # (num_windows * P_w,)
         j = (j_win.unsqueeze(0) + offsets).flatten()
         return i, j
 
-    def __call__(
-        self,
-        x: torch.Tensor,  # (..., S, D)
-        *,
-        r: int | None = None,
-    ) -> torch.Tensor:
-        S = x.size(-2)
-        # Cover only full windows; tokens in a trailing partial window stay as singletons (they
-        # have no within-window pair candidates under this layer's pair list, so they never
-        # appear as a merger). This keeps the algorithm valid when stacked layers produce
-        # non-multiple intermediate lengths under variable-rate compression.
-        num_windows = S // self.window_size
+    def __call__(self, x: torch.Tensor, *, r: int) -> torch.Tensor:
+        s = x.size(-2)
+        num_windows = s // self.window_size
         if num_windows == 0:
-            raise ValueError(f"sequence length S={S} must be ≥ window_size={self.window_size}")
+            raise ValueError(f"sequence length S={s} must be ≥ window_size={self.window_size}")
         i, j = self._windowed_pair_indices(num_windows, self.window_size, x.device)
         scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., num_windows * P_w)
-        if r is None:
-            if self.r_dist is None:
-                raise ValueError("LocalAllToAll requires either an `r_dist` at construction or `r=` at call time")
-            # The clamp keeps L = S - r ∈ [⌈S/4⌉, ⌈3S/4⌉] (within the paper's "L ∈ [0.4N, 0.6N]"
-            # spirit) so stacked layers don't collapse the sequence below the next module's needs.
-            r_min, r_max = max(1, S // 4), max(1, S - max(2, S // 4))
-            r = max(r_min, min(r_max, int(self.r_dist.sample().item() * S)))
-        else:
-            r = max(1, min(S - 1, r))
-        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=S)
+        r = max(1, min(s - 1, r))
+        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=s)

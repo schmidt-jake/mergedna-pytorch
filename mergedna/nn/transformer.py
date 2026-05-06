@@ -10,11 +10,14 @@ class TransformerEncoderLayer(torch.nn.Module):
     def __init__(
         self,
         attention: torch.nn.Module,
-        token_merger: Callable[[torch.Tensor], torch.Tensor],
+        token_merger: Callable[..., torch.Tensor],
         mlp: torch.nn.Module,
         merge_proj: torch.nn.Module,
     ) -> None:
         """A MergeDNA-style transformer encoder layer that merges tokens between the attention and MLP sublayers.
+
+        `token_merger(x, *, r=...)` should produce a `(*B, L, S)` source matrix; an optional
+        `r` keyword is forwarded when the parent encoder passes a per-layer schedule.
 
         NOTE: the attention and MLP modules must perform their own layer normalization.
         """
