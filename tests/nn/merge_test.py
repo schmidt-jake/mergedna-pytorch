@@ -237,6 +237,54 @@ class TestNoneSourceMatrix:
         assert out is x
 
 
+# ---------- compose() / project_mask() ----------
+
+
+class TestCompose:
+    def test_two_layer_compose(self, device):
+        # S1: (B, L1=2, N=4) — merges columns into 2 buckets [{0,1}, {2,3}].
+        # S2: (B, L2=1, L1=2) — merges those 2 buckets into 1.
+        # Composed (B, L2=1, N=4) should map every original column to row 0.
+        s1 = _hand_source([[0, 1], [2, 3]], N=4, batch=(2,), device=device)  # (2, 2, 4)
+        s2 = _hand_source([[0, 1]], N=2, batch=(2,), device=device)  # (2, 1, 2)
+        composed = M.compose([s1, s2])
+        assert composed.dtype == torch.bool
+        assert composed.shape == (2, 1, 4)
+        assert composed.all()  # every column maps to the only row 0
+
+    def test_compose_preserves_one_hot_invariant(self, device):
+        s1 = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)  # (2, 3, 6)
+        s2 = _hand_source([[0], [1, 2]], N=3, batch=(2,), device=device)  # (2, 2, 3)
+        composed = M.compose([s1, s2])
+        _validate_sm(composed, expected_shape=(2, 2, 6))
+
+    def test_compose_raises_on_none_entry(self, device):
+        s = _hand_source([[0, 1], [2, 3]], N=4, batch=(2,), device=device)
+        with pytest.raises(ValueError, match="None entries"):
+            M.compose([s, None])
+        with pytest.raises(ValueError, match="None entries"):
+            M.compose([None, s])
+
+
+class TestProjectMask:
+    def test_project_lifts_mask_to_input_space(self, device):
+        # S maps 6 base positions to 3 merged groups: [{0,1,2}, {3,4}, {5}].
+        s = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)  # (2, 3, 6)
+        # Mask group 1 (positions 3, 4) and group 2 (position 5).
+        mask_l = torch.tensor([[False, True, True], [True, False, True]], device=device)
+        out = M.project_mask(mask_l, s)
+        expected = torch.tensor(
+            [[False, False, False, True, True, True], [True, True, True, False, False, True]], device=device
+        )
+        assert out.dtype == torch.bool
+        torch.testing.assert_close(out, expected)
+
+    def test_project_mask_none_returns_input(self, device):
+        mask = torch.tensor([[True, False, True]], device=device)
+        out = M.project_mask(mask, None)
+        assert out is mask
+
+
 # ---------- merger classes (Bipartite / AllToAll / LocalAllToAll) ----------
 
 

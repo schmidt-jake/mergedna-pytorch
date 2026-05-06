@@ -229,7 +229,7 @@ class TestAsymmetricDepths:
 
         z, sms, _ = enc(x)  # (2, L, D), [layer-wise S], counts
         # Compose layer-wise S into one cumulative (B, L, N) bool source matrix, mirroring
-        # MergeDNA._compose_source_matrices.
+        # mergedna.nn.merge.compose.
         S = sms[0].float()
         for s in sms[1:]:
             S = s.float() @ S

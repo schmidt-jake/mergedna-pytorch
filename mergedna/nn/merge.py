@@ -12,7 +12,7 @@ Includes:
 
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -67,6 +67,37 @@ def unmerge(x: torch.Tensor, source_matrix: torch.Tensor | None) -> torch.Tensor
     D = x.size(-1)
     index = source_matrix.int().argmax(dim=-2)  # (*B, N)
     return x.gather(dim=-2, index=index.unsqueeze(-1).expand(*index.shape, D))
+
+
+def compose(sms: "Sequence[torch.Tensor | None]") -> torch.Tensor:
+    """Compose layer-wise source matrices into one cumulative `(..., S_out, S_in)` bool matrix.
+
+    Each `S_l` is bool with exactly one True per column (one-hot assignment), so the float matmul
+    of stacked `S_l` matrices is exact and the final `.bool()` recovers a valid source matrix.
+    Raises `ValueError` if any entry is `None` — `None` means the corresponding encoder layer
+    skipped merging and there is no source matrix to compose.
+    """
+    first = sms[0]
+    if first is None:
+        raise ValueError("cannot compose source matrices: list contains None entries")
+    out = first.float()
+    for s in sms[1:]:
+        if s is None:
+            raise ValueError("cannot compose source matrices: list contains None entries")
+        out = s.float() @ out
+    return out.bool()
+
+
+def project_mask(mask: torch.Tensor, source_matrix: torch.Tensor | None) -> torch.Tensor:
+    """Project a `(*B, L)` bool mask through `source_matrix` to a `(*B, S)` bool mask.
+
+    Bool-typed thin wrapper over `unmerge`: each input position inherits the mask flag of the
+    merged token that owns it. When `source_matrix is None`, the input mask is returned unchanged.
+    """
+    if source_matrix is None:
+        return mask
+    index = source_matrix.int().argmax(dim=-2)  # (*B, S)
+    return mask.gather(dim=-1, index=index)
 
 
 def _one_hot_source_matrix(assignment: torch.Tensor, L: int) -> torch.Tensor:

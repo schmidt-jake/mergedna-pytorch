@@ -6,6 +6,8 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
+from mergedna.nn import merge as merge_ops
+
 
 class MergeDNA(torch.nn.Module):
     def __init__(
@@ -104,8 +106,8 @@ class MergeDNA(torch.nn.Module):
         # decoders can run at fixed length and unmerge once at their boundary, mirroring the
         # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (papers/MergeDNA_notes.md:75). All-None lists mean
         # the corresponding encoder didn't merge; the decoder runs as a plain transformer.
-        S_latent = self._compose_source_matrices(latent_sms) if latent_sms[0] is not None else None
-        S_local = self._compose_source_matrices(local_sms) if local_sms[0] is not None else None
+        S_latent = merge_ops.compose(latent_sms) if latent_sms[0] is not None else None
+        S_local = merge_ops.compose(local_sms) if local_sms[0] is not None else None
         # counts at L = how many original N-positions each L-token represents.
         counts_at_L = S_local.float().sum(dim=-1).to(z.dtype) if S_local is not None else None
         # counts at K = cumulative back to N (B2): combine S_latent (K←L) with counts_at_L.
@@ -120,7 +122,7 @@ class MergeDNA(torch.nn.Module):
         # Tied (G2 default) reuses the embedder weight; untied uses a learned linear projection.
         if self.tied_embeddings:
             return z @ self.embedder.weight.T  # (B, N, V)
-        return self.output_proj(z)  # (B, N, V)  # (B, N, V)
+        return self.output_proj(z)  # (B, N, V)
 
     def forward(
         self,
@@ -190,12 +192,12 @@ class MergeDNA(torch.nn.Module):
     ) -> torch.Tensor:
         """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule.
 
-        Pass-2 always merges, so both lists must be all-non-None; `_compose_source_matrices` raises
+        Pass-2 always merges, so both lists must be all-non-None; `merge.compose` raises
         otherwise. `k` controls how many L-tokens are masked per sequence (gap C3); when `None`,
         defaults to `S_latent.size(-2)` (the original paper-spec coupling to latent depth).
         """
-        S_local = self._compose_source_matrices(local_sms)  # (B, L, N) bool
-        S_latent = self._compose_source_matrices(latent_sms)  # (B, K, L) bool
+        S_local = merge_ops.compose(local_sms)  # (B, L, N) bool
+        S_latent = merge_ops.compose(latent_sms)  # (B, K, L) bool
         B, L, _ = S_local.shape
 
         # g_i = number of L-tokens that merged into latent token i; clamp to avoid /0.
@@ -239,22 +241,3 @@ class MergeDNA(torch.nn.Module):
         per_layer = total_r // num_layers
         rem = total_r - per_layer * num_layers
         return [per_layer + rem] + [per_layer] * (num_layers - 1)
-
-    @staticmethod
-    def _compose_source_matrices(sms: Sequence[torch.Tensor | None]) -> torch.Tensor:
-        """Compose layer-wise source matrices into one (..., S_out, S_in) bool matrix.
-
-        Each S_l is bool with exactly one True per column (one-hot assignment), so the float matmul
-        of stacked S_l matrices is exact and the final .bool() recovers a valid source matrix.
-        Caller must ensure no element is None — `None` means the corresponding encoder layer
-        skipped merging and there is no source matrix to compose.
-        """
-        first = sms[0]
-        if first is None:
-            raise ValueError("cannot compose source matrices: list contains None entries")
-        out = first.float()
-        for s in sms[1:]:
-            if s is None:
-                raise ValueError("cannot compose source matrices: list contains None entries")
-            out = s.float() @ out
-        return out.bool()
