@@ -1,3 +1,4 @@
+import pytest
 import torch
 from mergedna.model import MergeDNA
 from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, proportional_sdpa
@@ -114,6 +115,7 @@ def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> Merg
     )
 
 
+@pytest.mark.slow
 def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
     batch_size, sequence_length = 8, 256
     d_model, num_heads = 64, 4
