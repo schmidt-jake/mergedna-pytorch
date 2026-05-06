@@ -1,0 +1,141 @@
+"""Algorithms for merging tokens.
+
+Merge algorithms produce a boolean source matrix (B, L, N) that maps how (a batch of) N tokens
+should be merged to produce L merged tokens. Only merge-eligible tokens should be passed to these
+algorithms (no CLS or register tokens).
+
+Includes:
+- soft bipartite (ToMe)
+- all-to-all top-k
+- local top-k (MergeDNA)
+"""
+
+import math
+from collections.abc import Callable
+
+import torch
+
+
+def merge(x: torch.Tensor, source_matrix: torch.Tensor, reduce: str = "mean") -> torch.Tensor:
+    """Merge tokens in `x` according to `source_matrix` with the specified reduction."""
+    *B, N, D = x.shape
+    L = source_matrix.size(-2)
+    # `source_matrix` is bool (*B, L, N); each column has one True at row l, which is the destination.
+    index = source_matrix.int().argmax(dim=-2)  # (*B, N)
+    out = x.new_zeros((*B, L, D))
+    return out.scatter_reduce(
+        dim=-2, index=index.unsqueeze(-1).expand(*B, N, D), src=x, reduce=reduce, include_self=False
+    )
+
+
+def unmerge(x: torch.Tensor, source_matrix: torch.Tensor) -> torch.Tensor:
+    """Unmerge tokens in `x` according to `source_matrix`. Each unmerged token is a copy of its source merged token."""
+    D = x.size(-1)
+    index = source_matrix.int().argmax(dim=-2)  # (*B, N)
+    return x.gather(dim=-2, index=index.unsqueeze(-1).expand(*index.shape, D))
+
+
+def _one_hot_source_matrix(assignment: torch.Tensor, L: int) -> torch.Tensor:
+    """Convert (*B, N) per-token assignments in [0, L) into a (*B, L, N) boolean source matrix."""
+    return torch.nn.functional.one_hot(assignment, num_classes=L).transpose(-1, -2).bool()
+
+
+class Bipartite:
+    def __init__(
+        self, metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1)
+    ) -> None:
+        self.metric = metric
+
+    def __call__(
+        self,
+        x: torch.Tensor,  # (..., S, D)
+    ) -> torch.Tensor:
+        """Adapted from https://github.com/facebookresearch/ToMe/blob/main/tome/merge.py."""
+        *B, _, _ = x.shape
+        a, b = x.chunk(2, dim=-2)  # (..., S/2, D)
+        Sb = b.size(-2)
+        scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (..., Sa, Sb)
+        _, node_idx = scores.max(dim=-1)  # (..., Sa)
+        # Every a-token merges into its best b-match; b-tokens occupy l = 0..Sb-1.
+        n_to_l = torch.cat([node_idx, torch.arange(Sb, device=x.device).expand(*B, Sb)], dim=-1)
+        return _one_hot_source_matrix(n_to_l, L=Sb)
+
+
+def _topk_merge_source_matrix_from_pairs(
+    scores: torch.Tensor,  # (*B, P)
+    i: torch.Tensor,  # (P,), merger end of each pair (i > j)
+    j: torch.Tensor,  # (P,), absorber end of each pair
+    r: int,
+    S: int,
+) -> torch.Tensor:
+    """Build a (*B, L, S) source matrix by picking r mergers from the candidate pair list.
+
+    Each token's best partner is the `j` of its highest-scoring pair where it appears as `i`.
+    The top-r tokens by best-partner score become mergers; the strict `i > j` direction (caller's
+    responsibility, e.g. via `tril_indices`) makes the merge graph a forest, so transitive groups
+    resolve with path compression and L = S - r holds even when picked pairs share endpoints.
+    """
+    *B, P = scores.shape
+    i_exp = i.expand(*B, P)
+    j_exp = j.expand(*B, P)
+    best_score = scores.new_full((*B, S), float("-inf")).scatter_reduce(
+        dim=-1, index=i_exp, src=scores, reduce="amax", include_self=True
+    )
+    # Best partner per merger: sort pairs by score ascending then scatter j; last-write-wins
+    # leaves each bucket holding j of the highest-score pair in its group.
+    order = scores.argsort(dim=-1)
+    best_partner = scores.new_zeros(*B, S, dtype=torch.long).scatter(
+        dim=-1, index=i_exp.gather(-1, order), src=j_exp.gather(-1, order)
+    )
+    _, top_n = best_score.topk(r, dim=-1)  # (*B, r)
+    top_absorber = best_partner.gather(-1, top_n)  # (*B, r)
+    idx = torch.arange(S, device=scores.device)
+    parent = idx.expand(*B, S).clone()
+    parent.scatter_(-1, top_n, top_absorber)
+    # Path-compress; parents always point strictly lower so ⌈log2 S⌉ doubling steps suffice.
+    for _ in range(int(math.ceil(math.log2(max(S, 2)))) + 1):
+        parent = parent.gather(-1, parent)
+    # Dense relabel: survivors take sequential l in original order, mergers inherit their root's l.
+    survives = parent == idx
+    n_to_l = (survives.long().cumsum(dim=-1) - 1).gather(-1, parent)
+    return _one_hot_source_matrix(n_to_l, L=S - r)
+
+
+class AllToAll:
+    def __init__(
+        self, metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1)
+    ) -> None:
+        self.metric = metric
+
+    def __call__(
+        self,
+        x: torch.Tensor,  # (..., N, D)
+        r: int,
+    ) -> torch.Tensor:
+        N = x.size(-2)
+        i, j = torch.tril_indices(N, N, offset=-1, device=x.device, dtype=torch.long)  # J = N * (N - 1) // 2
+        scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J)
+        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=N)
+
+
+class LocalAllToAll:
+    def __init__(
+        self,
+        window_size: int,
+        metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
+    ) -> None:
+        self.metric = metric
+        self.window_size = window_size
+
+    def __call__(
+        self,
+        x: torch.Tensor,  # (..., S, D)
+        r: int,
+    ) -> torch.Tensor:
+        S = x.size(-2)
+        i, j = torch.tril_indices(S, S, offset=-1, device=x.device, dtype=torch.long)  # J = S * (S - 1) // 2
+        # Restrict to within-window pairs; J' = (S/W) * W*(W-1)/2.
+        same_window = (i // self.window_size) == (j // self.window_size)
+        i, j = i[same_window], j[same_window]
+        scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J')
+        return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=S)
