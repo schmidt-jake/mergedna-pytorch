@@ -51,7 +51,7 @@ unfixable = ["F401"]
 convention = "google"
 
 [tool.pytest.ini_options]
-addopts = "-s --tb=long -m 'not slow'"
+addopts = "-s --tb=long --strict-markers --strict-config -m 'not slow'"
 log_cli = true
 log_cli_format = "%(asctime)s %(processName)s %(levelname)s %(name)s %(pathname)s:%(lineno)d %(message)s"
 log_cli_level = "DEBUG"
