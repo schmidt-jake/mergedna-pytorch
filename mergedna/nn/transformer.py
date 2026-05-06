@@ -156,3 +156,20 @@ class TransformerDecoder(torch.nn.Module):
         if self.norm is not None:
             x = self.norm(x)
         return x
+
+
+class TiedEmbeddingHead(torch.nn.Module):
+    """Output projection that ties weights to an `nn.Embedding`.
+
+    Forwards `z @ embedder.weight.T`, mapping `(*, D)` features back into the embedder's
+    vocabulary space. Used as the default `head` argument to `MergeDNA` when callers don't
+    supply a custom output Module — keeps the param count small for simple language models.
+    For independent output parameters, pass `head=torch.nn.Linear(D, V)` instead.
+    """
+
+    def __init__(self, embedder: torch.nn.Embedding) -> None:
+        super().__init__()
+        self.embedder = embedder
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return z @ self.embedder.weight.T
