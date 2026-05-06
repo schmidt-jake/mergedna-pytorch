@@ -83,14 +83,23 @@ class Bipartite:
         self,
         x: torch.Tensor,  # (..., S, D)
     ) -> torch.Tensor:
-        """Adapted from https://github.com/facebookresearch/ToMe/blob/main/tome/merge.py."""
-        *B, _, _ = x.shape
-        a, b = x.chunk(2, dim=-2)  # (..., S/2, D)
+        """Adapted from https://github.com/facebookresearch/ToMe/blob/main/tome/merge.py.
+
+        Uses ToMe's empirically-best **alternating** partition (A = even indices, B = odd indices)
+        rather than the front/back chunk split — see `papers/ToMe_notes.md:54`. Adjacent positions
+        end up in different partitions, which keeps highly-correlated neighbours mergeable.
+        """
+        *B, S, _ = x.shape
+        a = x[..., 0::2, :]  # original positions 0, 2, 4, ...
+        b = x[..., 1::2, :]  # original positions 1, 3, 5, ...
         Sb = b.size(-2)
         scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (..., Sa, Sb)
-        _, node_idx = scores.max(dim=-1)  # (..., Sa)
-        # Every a-token merges into its best b-match; b-tokens occupy l = 0..Sb-1.
-        n_to_l = torch.cat([node_idx, torch.arange(Sb, device=x.device).expand(*B, Sb)], dim=-1)
+        _, a_to_b = scores.max(dim=-1)  # (..., Sa) — for each A-token, the B-slot it merges into
+        # n_to_l is indexed by ORIGINAL position 0..S-1: even positions take their A->B match,
+        # odd positions take their own slot l in [0, Sb).
+        n_to_l = a_to_b.new_empty(*B, S)
+        n_to_l[..., 0::2] = a_to_b
+        n_to_l[..., 1::2] = torch.arange(Sb, device=x.device).expand(*B, Sb)
         return _one_hot_source_matrix(n_to_l, L=Sb)
 
 

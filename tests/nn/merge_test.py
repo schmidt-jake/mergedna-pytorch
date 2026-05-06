@@ -308,20 +308,37 @@ class TestMergers:
 
 class TestBipartite:
     def test_a_tokens_pick_their_best_b_match(self, device):
-        # x = [a0, a1, a2 | b0, b1, b2] where each b is a permuted copy of an a.
-        a = torch.randn(2, 3, 4, device=device)
+        # Alternating partition: A = even positions, B = odd positions.
+        # Build x so that even-index A-token a_i closely matches the odd-index B-token at slot j_i.
+        a = torch.randn(2, 3, 4, device=device)  # (B, Sa=3, D)
         b = torch.empty_like(a)
-        b[:, 0] = a[:, 2]  # b0 ≈ a2
-        b[:, 1] = a[:, 0]  # b1 ≈ a0
-        b[:, 2] = a[:, 1]  # b2 ≈ a1
-        x = torch.cat([a, b], dim=-2)
-        sm = M.Bipartite()(x)
-        # Output layout: l = 0..Sb-1 holds b's slots; merged a-tokens land in their b's slot.
-        assert sm[:, 1, 0].all()  # a0 (col 0) → l=1 (b1's slot)
-        assert sm[:, 2, 1].all()  # a1 (col 1) → l=2 (b2's slot)
-        assert sm[:, 0, 2].all()  # a2 (col 2) → l=0 (b0's slot)
+        b[:, 0] = a[:, 2]  # b at slot 0 ≈ a2
+        b[:, 1] = a[:, 0]  # b at slot 1 ≈ a0
+        b[:, 2] = a[:, 1]  # b at slot 2 ≈ a1
+        # Interleave: original positions [a0, b0, a1, b1, a2, b2] = even/odd partition.
+        x = torch.empty(2, 6, 4, device=device)
+        x[:, 0::2] = a
+        x[:, 1::2] = b
+        sm = M.Bipartite()(x)  # (B, L=3, S=6)
+        # a0 at original col 0 → best match is b1 (slot 1).
+        assert sm[:, 1, 0].all()
+        # a1 at original col 2 → best match is b2 (slot 2).
+        assert sm[:, 2, 2].all()
+        # a2 at original col 4 → best match is b0 (slot 0).
+        assert sm[:, 0, 4].all()
+        # b-tokens occupy their own slot at their odd original column.
         for li in range(3):
-            assert sm[:, li, 3 + li].all()  # b-tokens at their own l
+            assert sm[:, li, 1 + 2 * li].all()
+
+    def test_b_tokens_occupy_their_own_slot(self, device):
+        # Independent of which A-tokens merge where, every B-token at original odd position 2k+1
+        # must hold output slot k — that's the alternating-partition contract.
+        D, S = 4, 8
+        x = torch.randn(2, S, D, device=device)
+        sm = M.Bipartite()(x)  # (B, Sb, S)
+        for b in range(2):
+            for k in range(S // 2):
+                assert sm[b, k, 2 * k + 1], f"b-token at pos {2 * k + 1} not at slot {k}"  # b-tokens at their own l
 
 
 class TestLocalAllToAll:
