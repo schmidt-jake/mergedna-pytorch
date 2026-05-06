@@ -47,7 +47,11 @@ class TransformerEncoderLayer(torch.nn.Module):
 
 class TransformerDecoderLayer(torch.nn.Module):
     def __init__(self, attention: torch.nn.Module, mlp: torch.nn.Module) -> None:
-        """A MergeDNA-style transformer decoder layer that unmerges tokens between the attention and MLP sublayers.
+        """A standard transformer decoder layer that runs at fixed length.
+
+        Unmerging from the encoder's source matrix happens once in the encapsulating
+        `TransformerDecoder` after all layers, so decoder depth is now decoupled from
+        encoder depth (paper's `Ẑ_N = Sᵀ Ẑ_L` formulation, see `papers/MergeDNA_notes.md:75`).
 
         NOTE: the attention and MLP modules must perform their own layer normalization.
         """
@@ -55,17 +59,8 @@ class TransformerDecoderLayer(torch.nn.Module):
         self.attention = attention
         self.mlp = mlp
 
-    def forward(self, x: torch.Tensor, source_matrix: torch.Tensor | None, **attn_kwargs: Any) -> torch.Tensor:
-        if source_matrix is None:
-            # Mirror of an encoder layer that didn't merge — attention runs at fixed length with no
-            # proportional-attention `counts` adjustment, and unmerge is a no-op.
-            x = x + self.attention(x, **attn_kwargs)
-        else:
-            # Pre-unmerge attention sees `x` of length L; each L-token spans `source_matrix.sum(-1)`
-            # bases — that's the proportional-attention `counts` for ToMe's kernel.
-            counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L)
-            x = x + self.attention(x, counts=counts, **attn_kwargs)
-            x = merge.unmerge(x, source_matrix)
+    def forward(self, x: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+        x = x + self.attention(x, **attn_kwargs)
         x = x + self.mlp(x)
         return x
 
@@ -102,10 +97,28 @@ class TransformerDecoder(torch.nn.Module):
         self.layers = torch.nn.modules.transformer._get_clones(layer, num_layers)
         self.norm = norm
 
-    def forward(self, x: torch.Tensor, source_matrices: list[torch.Tensor], **attn_kwargs: Any) -> torch.Tensor:
-        # First decoder layer unmerges with the *last* encoder layer's source matrix, etc.
-        for layer, source_matrix in zip(self.layers, reversed(source_matrices), strict=True):
-            x = layer(x, source_matrix, **attn_kwargs)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        source_matrix: torch.Tensor | None = None,
+        **attn_kwargs: Any,
+    ) -> torch.Tensor:
+        """Run all decoder layers at fixed length, then unmerge once with `source_matrix`.
+
+        `source_matrix` has shape `(*B, L_out, L_in)` where `L_in == x.shape[-2]` and `L_out` is
+        the post-unmerge length. When `None`, the decoder runs as a plain transformer at fixed
+        length (no unmerge). Decoder depth is independent of how many encoder layers contributed
+        to `source_matrix` — see `papers/MergeDNA_notes.md:75`.
+        """
+        if source_matrix is not None:
+            # Each input token represents `source_matrix.sum(-1)` source positions; that's the
+            # proportional-attention `counts` used by every layer in this decoder.
+            counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L_in)
+            attn_kwargs = {**attn_kwargs, "counts": counts}
+        for layer in self.layers:
+            x = layer(x, **attn_kwargs)
+        x = merge.unmerge(x, source_matrix)
         if self.norm is not None:
             x = self.norm(x)
         return x

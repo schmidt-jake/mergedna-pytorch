@@ -204,9 +204,13 @@ class LocalAllToAll:
         r: int | None = None,
     ) -> torch.Tensor:
         S = x.size(-2)
-        if S % self.window_size != 0:
-            raise ValueError(f"sequence length S={S} must be a multiple of window_size={self.window_size}")
+        # Cover only full windows; tokens in a trailing partial window stay as singletons (they
+        # have no within-window pair candidates under this layer's pair list, so they never
+        # appear as a merger). This keeps the algorithm valid when stacked layers produce
+        # non-multiple intermediate lengths under variable-rate compression.
         num_windows = S // self.window_size
+        if num_windows == 0:
+            raise ValueError(f"sequence length S={S} must be ≥ window_size={self.window_size}")
         i, j = self._windowed_pair_indices(num_windows, self.window_size, x.device)
         scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., num_windows * P_w)
         if r is None:

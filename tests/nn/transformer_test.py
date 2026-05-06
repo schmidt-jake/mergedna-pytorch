@@ -199,6 +199,57 @@ class TestNoMergePath:
         assert sms == [None, None, None]
 
 
+# ---------- asymmetric encoder/decoder depths (gap A3) ----------
+
+
+class TestAsymmetricDepths:
+    """Decoder operates at fixed length and unmerges once — its depth is independent of the encoder's."""
+
+    @pytest.mark.parametrize("enc_layers,dec_layers", [(2, 1), (4, 2), (1, 3)])
+    def test_decoder_decoupled_from_encoder_depth(self, device, enc_layers, dec_layers):
+        from mergedna.nn.transformer import (
+            TransformerDecoder,
+            TransformerDecoderLayer,
+            TransformerEncoder,
+        )
+
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)
+        enc = TransformerEncoder(layer=_make_layer(D), num_layers=enc_layers).to(device)
+        dec = TransformerDecoder(
+            layer=TransformerDecoderLayer(
+                attention=_LinearAttn(torch.nn.Linear(D, D).to(device)),
+                mlp=torch.nn.Linear(D, D).to(device),
+            ),
+            num_layers=dec_layers,
+        ).to(device)
+
+        z, sms = enc(x)  # (2, L, D), [layer-wise S]
+        # Compose layer-wise S into one cumulative (B, L, N) bool source matrix, mirroring
+        # MergeDNA._compose_source_matrices.
+        S = sms[0].float()
+        for s in sms[1:]:
+            S = s.float() @ S
+        S = S.bool()
+        out = dec(z, source_matrix=S)
+        assert out.shape == (2, N, D)  # full unmerge to original length, regardless of dec_layers
+
+    def test_no_source_matrix_runs_at_fixed_length(self, device):
+        from mergedna.nn.transformer import TransformerDecoder, TransformerDecoderLayer
+
+        D = 4
+        x = torch.randn(2, 8, D, device=device)
+        dec = TransformerDecoder(
+            layer=TransformerDecoderLayer(
+                attention=_LinearAttn(torch.nn.Linear(D, D).to(device)),
+                mlp=torch.nn.Linear(D, D).to(device),
+            ),
+            num_layers=3,
+        ).to(device)
+        out = dec(x, source_matrix=None)
+        assert out.shape == x.shape
+
+
 # ---------- TransformerEncoder ----------
 
 

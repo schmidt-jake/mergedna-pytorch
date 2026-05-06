@@ -1,5 +1,7 @@
 """The full MergeDNA model: local encoder -> latent encoder -> latent decoder -> local decoder."""
 
+from collections.abc import Sequence
+
 import torch
 import torch.nn.functional as F
 
@@ -45,16 +47,27 @@ class MergeDNA(torch.nn.Module):
 
     def _encode(
         self, z: torch.Tensor, *, local_merge: bool, latent_merge: bool
-    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor | None], list[torch.Tensor | None]]:
         # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
         z, local_sms = self.local_encoder(z, merge_tokens=local_merge)
         z, latent_sms = self.latent_encoder(z, merge_tokens=latent_merge)
         return z, local_sms, latent_sms
 
-    def _decode(self, z: torch.Tensor, local_sms: list[torch.Tensor], latent_sms: list[torch.Tensor]) -> torch.Tensor:
+    def _decode(
+        self,
+        z: torch.Tensor,
+        local_sms: Sequence[torch.Tensor | None],
+        latent_sms: Sequence[torch.Tensor | None],
+    ) -> torch.Tensor:
         # z: (B, K, D) -> (B, L, D) -> (B, N, D) -> (B, N, V) via tied weights.
-        z = self.latent_decoder(z, latent_sms)
-        z = self.local_decoder(z, local_sms)
+        # Compose per-layer source matrices into a single cumulative S for each module so the
+        # decoders can run at fixed length and unmerge once at their boundary, mirroring the
+        # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (papers/MergeDNA_notes.md:75). All-None lists mean
+        # the corresponding encoder didn't merge; the decoder runs as a plain transformer.
+        S_latent = self._compose_source_matrices(latent_sms) if latent_sms[0] is not None else None
+        S_local = self._compose_source_matrices(local_sms) if local_sms[0] is not None else None
+        z = self.latent_decoder(z, source_matrix=S_latent)
+        z = self.local_decoder(z, source_matrix=S_local)
         return z @ self.embedder.weight.T  # (B, N, V)
 
     def forward(
@@ -95,8 +108,16 @@ class MergeDNA(torch.nn.Module):
 
         return L_mtr + lambda_latent * L_mtr_prime + L_amtm
 
-    def _sample_amtm_mask(self, local_sms: list[torch.Tensor], latent_sms: list[torch.Tensor]) -> torch.Tensor:
-        """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule."""
+    def _sample_amtm_mask(
+        self,
+        local_sms: Sequence[torch.Tensor | None],
+        latent_sms: Sequence[torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule.
+
+        Pass-2 always merges, so both lists must be all-non-None; `_compose_source_matrices` raises
+        otherwise.
+        """
         S_local = self._compose_source_matrices(local_sms)  # (B, L, N) bool
         S_latent = self._compose_source_matrices(latent_sms)  # (B, K, L) bool
         B, L, _ = S_local.shape
@@ -117,13 +138,20 @@ class MergeDNA(torch.nn.Module):
         return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)
 
     @staticmethod
-    def _compose_source_matrices(sms: list[torch.Tensor]) -> torch.Tensor:
+    def _compose_source_matrices(sms: Sequence[torch.Tensor | None]) -> torch.Tensor:
         """Compose layer-wise source matrices into one (..., S_out, S_in) bool matrix.
 
         Each S_l is bool with exactly one True per column (one-hot assignment), so the float matmul
         of stacked S_l matrices is exact and the final .bool() recovers a valid source matrix.
+        Caller must ensure no element is None — `None` means the corresponding encoder layer
+        skipped merging and there is no source matrix to compose.
         """
-        out = sms[0].float()
+        first = sms[0]
+        if first is None:
+            raise ValueError("cannot compose source matrices: list contains None entries")
+        out = first.float()
         for s in sms[1:]:
+            if s is None:
+                raise ValueError("cannot compose source matrices: list contains None entries")
             out = s.float() @ out
         return out.bool()
