@@ -10,7 +10,6 @@ Includes:
 - local top-k (MergeDNA)
 """
 
-import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -248,13 +247,13 @@ class LocalAllToAll:
         self.window_size = window_size
 
     @staticmethod
-    @functools.lru_cache(maxsize=64)
     def _windowed_pair_indices(
         num_windows: int, window_size: int, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Per-window (i, j) tril pair list, then offset by each window's base index. Avoids the
         # O(S²) full tril allocation of a naive implementation — go straight to the O(S·W)
-        # candidate set used by the paper's local-window merge primitive.
+        # candidate set used by the paper's local-window merge primitive. Recomputed each call;
+        # `torch.compile`-safe (no Python-level memoization that Dynamo would have to bypass).
         i_win, j_win = torch.tril_indices(window_size, window_size, offset=-1, device=device, dtype=torch.long)
         offsets = (torch.arange(num_windows, device=device, dtype=torch.long) * window_size).unsqueeze(-1)
         i = (i_win.unsqueeze(0) + offsets).flatten()  # (num_windows * P_w,)
