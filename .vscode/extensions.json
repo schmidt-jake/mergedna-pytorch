@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "DavidAnson.vscode-markdownlint",
+    "njpwerner.autodocstring",
+    "streetsidesoftware.code-spell-checker",
+    "tamasfe.even-better-toml",
+    "charliermarsh.ruff",
+    "ms-python.python",
+    "astral-sh.ty"
+  ]
+}
