@@ -25,7 +25,12 @@ class TransformerEncoderLayer(torch.nn.Module):
         self.merge_proj = merge_proj
 
     def forward(
-        self, x: torch.Tensor, *, merge_tokens: bool = True, **attn_kwargs: Any
+        self,
+        x: torch.Tensor,
+        *,
+        merge_tokens: bool = True,
+        merger_r: int | None = None,
+        **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # x: (*B, S, D)
         # Peek at `counts` (threaded by TransformerEncoder for proportional attention) and reuse it
@@ -35,7 +40,11 @@ class TransformerEncoderLayer(torch.nn.Module):
         sizes = attn_kwargs.get("counts")  # (*B, S) or None
         x = x + self.attention(x, **attn_kwargs)
         if merge_tokens:
-            source_matrix = self.token_merger(self.merge_proj(x))  # (*B, L, S)
+            # `merger_r` (gap D1/D2) lets the parent encoder pick a per-layer reduction count from
+            # a global L target; it's forwarded only when set so mergers without an `r=` kwarg
+            # remain unaffected.
+            merger_kwargs = {"r": merger_r} if merger_r is not None else {}
+            source_matrix = self.token_merger(self.merge_proj(x), **merger_kwargs)  # (*B, L, S)
             x = merge.merge(x, source_matrix, sizes=sizes, reduce="weighted_mean")  # (*B, L, D)
         else:
             # No merging: return None so downstream merge / unmerge can short-circuit instead of
@@ -77,6 +86,7 @@ class TransformerEncoder(torch.nn.Module):
         *,
         counts: torch.Tensor | None = None,
         merge_tokens: bool = True,
+        r_schedule: list[int] | None = None,
         **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, list[torch.Tensor | None], torch.Tensor]:
         """Run the encoder; thread `counts` through every layer's attention and merge.
@@ -86,13 +96,20 @@ class TransformerEncoder(torch.nn.Module):
         an earlier module (so the latent encoder sees ≈2 instead of 1 after the local encoder
         compressed by half, etc.); when `None`, defaults to ones. The final cumulative `counts` is
         returned so the next module can continue the chain — fixes gap B1.
+
+        `r_schedule` (gap D1/D2) is an optional per-layer list of merge-reduction counts; when
+        set, layer `l` calls its merger with `r=r_schedule[l]`. Mergers without an `r=` kwarg are
+        unaffected. Length must equal the number of layers.
         """
         *B, S, _ = x.shape
         if counts is None:
             counts = x.new_ones(*B, S)  # (*B, S); each input token represents one base initially.
+        if r_schedule is not None and len(r_schedule) != len(self.layers):
+            raise ValueError(f"r_schedule length {len(r_schedule)} != num_layers {len(self.layers)}")
         source_matrices: list[torch.Tensor | None] = []
-        for layer in self.layers:
-            x, source_matrix = layer(x, counts=counts, merge_tokens=merge_tokens, **attn_kwargs)
+        for layer_idx, layer in enumerate(self.layers):
+            merger_r = r_schedule[layer_idx] if r_schedule is not None else None
+            x, source_matrix = layer(x, counts=counts, merge_tokens=merge_tokens, merger_r=merger_r, **attn_kwargs)
             source_matrices.append(source_matrix)
             # After this layer's merge, each output token represents the sum of its sources' counts.
             # When merging is disabled, `source_matrix` is None and counts pass through unchanged.

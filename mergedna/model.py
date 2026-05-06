@@ -59,8 +59,17 @@ class MergeDNA(torch.nn.Module):
         size at the latent encoder's output — needed to chain into the decoder so proportional
         attention stays calibrated past module boundaries (gap B1).
         """
+        # Sample a target post-local-encoder length L per the paper's Gaussian-on-N/2 rule
+        # (gap D1) and split into a uniform per-layer schedule (gap D2). Only applied when
+        # local merging is on; the latent encoder still uses its merger's default policy.
+        n = z.size(-2)
+        r_schedule: list[int] | None = None
+        if local_merge:
+            target_l = self._sample_target_l(n, device=z.device)
+            num_local_layers = len(getattr(self.local_encoder, "layers", []))
+            r_schedule = self._uniform_r_schedule(n, target_l, num_layers=num_local_layers)
         # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
-        z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge)
+        z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge, r_schedule=r_schedule)
         z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=latent_merge)
         return z, local_sms, latent_sms, counts
 
@@ -128,9 +137,15 @@ class MergeDNA(torch.nn.Module):
         L_mtr = F.cross_entropy(logits_p1.transpose(1, 2), targets)
 
         # Pass 2: L'_MTR — latent merging too; φ frozen (no_grad through embedder + local encoder).
+        # Sample the same kind of global L target (gap D1/D2) directly here since pass 2 doesn't
+        # route through `_encode` (it needs to split no_grad/grad across the two encoders).
         with torch.no_grad():
             z_p2 = self._embed(x)
-            z_l_p2, local_sms_p2, counts_l_p2 = self.local_encoder(z_p2, merge_tokens=True)
+            num_local_layers = len(getattr(self.local_encoder, "layers", []))
+            r_schedule_p2 = self._uniform_r_schedule(
+                N, self._sample_target_l(N, device=z_p2.device), num_layers=num_local_layers
+            )
+            z_l_p2, local_sms_p2, counts_l_p2 = self.local_encoder(z_p2, merge_tokens=True, r_schedule=r_schedule_p2)
         z_k_p2, latent_sms_p2, _ = self.latent_encoder(z_l_p2, counts=counts_l_p2, merge_tokens=True)
         logits_p2 = self._decode(z_k_p2, local_sms_p2, latent_sms_p2)
         L_mtr_prime = F.cross_entropy(logits_p2.transpose(1, 2), targets)
@@ -176,6 +191,31 @@ class MergeDNA(torch.nn.Module):
         # Lift M_L to base level: each base inherits the mask flag of its L-token.
         n_to_l = S_local.int().argmax(dim=-2)  # (B, N)
         return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)  # (B, N)
+
+    @staticmethod
+    def _sample_target_l(n: int, *, device: torch.device | None = None) -> int:
+        """Sample a target post-local-encoder length L from Normal(n/2, 0.05·n), clipped to [0.4n, 0.6n].
+
+        Matches the paper's variable-rate compression sampler (papers/MergeDNA_notes.md:39, 158).
+        Replaces the per-layer `r_dist.sample()` path so the cumulative compression has a global
+        target instead of being a product of independent layer-wise samples.
+        """
+        sample = float(torch.normal(mean=n / 2.0, std=0.05 * n, size=(), device=device).item())
+        return int(round(max(0.4 * n, min(0.6 * n, sample))))
+
+    @staticmethod
+    def _uniform_r_schedule(n: int, target_l: int, *, num_layers: int) -> list[int]:
+        """Distribute `n − target_l` reductions across `num_layers` uniformly.
+
+        Remainder lands on the first layer so cumulative L hits the target exactly. Caller is
+        responsible for passing this to `TransformerEncoder.forward(r_schedule=...)`.
+        """
+        if num_layers <= 0:
+            raise ValueError(f"{num_layers=} must be ≥ 1")
+        total_r = max(0, n - target_l)
+        per_layer = total_r // num_layers
+        rem = total_r - per_layer * num_layers
+        return [per_layer + rem] + [per_layer] * (num_layers - 1)
 
     @staticmethod
     def _compose_source_matrices(sms: Sequence[torch.Tensor | None]) -> torch.Tensor:

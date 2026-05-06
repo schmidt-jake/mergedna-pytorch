@@ -63,13 +63,9 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     ),
                     window_size=_LOCAL_WINDOW_SIZE,
                 ),
-                token_merger=LocalAllToAll(
-                    # Beta(5, 5) is centred at 0.5 with std ≈ 0.15; matches the paper's
-                    # "L ∈ [0.4N, 0.6N]" sampling far better than uniform Beta(1, 1) and keeps
-                    # output length stable enough to feed the latent encoder's Bipartite halving.
-                    r_dist=torch.distributions.Beta(5.0, 5.0),
-                    window_size=16,
-                ),
+                # Per-layer `r` is supplied by `MergeDNA._encode`'s global Gaussian-L sampler
+                # (gap D1/D2), so the merger doesn't need its own `r_dist` constructor argument.
+                token_merger=LocalAllToAll(window_size=16),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
                     torch.nn.Linear(d_model, d_model * 4),
