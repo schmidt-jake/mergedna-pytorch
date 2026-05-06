@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from mergedna import sampling
 from mergedna.nn import merge as merge_ops
+from mergedna.nn.transformer import TiedEmbeddingHead
 from mergedna.utils import SinusoidalPE
 
 
@@ -20,37 +21,31 @@ class MergeDNA(torch.nn.Module):
         latent_decoder: torch.nn.Module,
         local_decoder: torch.nn.Module,
         *,
-        pe_mode: str = "pre",
-        tied_embeddings: bool = True,
+        pos_emb: torch.nn.Module | None = None,
+        head: torch.nn.Module | None = None,
     ):
         """Initialize the MergeDNA hierarchical autoencoder.
 
-        `pe_mode` (gap G1): "pre" (default) adds sinusoidal PE once at the input;
-        "post" is reserved for re-adding PE after each module boundary using cumulative S
-        (not yet implemented — see plan-solutions-for-a-g-sleepy-babbage).
+        `pos_emb`: Module mapping `(*, S, D) → (S, D)` positional encoding. Defaults to
+        `SinusoidalPE()` (standard Vaswani sinusoidal). Pluggable seam for RoPE / ALiBi /
+        learned PE.
 
-        `tied_embeddings` (gap G2): when True (default), output logits are
-        `z @ embedder.weight.T`. When False, a separate `output_proj: Linear(D, V)` is learned.
+        `head`: Module mapping `(*, S, D) → (*, S, V)` output logits. Defaults to
+        `TiedEmbeddingHead(embedder)` which reuses the embedder weight (`z @ embedder.weight.T`).
+        Pass an explicit `nn.Linear(D, V)` to learn independent output parameters instead.
         """
         super().__init__()
-        if pe_mode not in ("pre", "post"):
-            raise ValueError(f"pe_mode must be 'pre' or 'post', got {pe_mode!r}")
-        if pe_mode == "post":
-            raise NotImplementedError("pe_mode='post' is not yet implemented")
-        self.pe_mode = pe_mode
-        self.tied_embeddings = tied_embeddings
         self.embedder = embedder
-        self.pos_emb = SinusoidalPE()  # made pluggable in reconcile #5
+        self.pos_emb = pos_emb if pos_emb is not None else SinusoidalPE()
+        self.head = head if head is not None else TiedEmbeddingHead(embedder)
         self.local_encoder = local_encoder
         self.latent_encoder = latent_encoder
         self.latent_decoder = latent_decoder
         self.local_decoder = local_decoder
-        # Learnable [MASK] embedding for AMTM (gap C1). Kept separate from the base vocabulary
-        # so the tied output projection (z @ embedder.weight.T) still emits A/C/G/T logits only.
+        # Learnable [MASK] embedding for AMTM. Kept separate from the base vocabulary so the
+        # default tied head emits A/C/G/T logits only.
         d_model = embedder.embedding_dim
         self.mask_embedding = torch.nn.Parameter(torch.randn(d_model) / math.sqrt(d_model))
-        if not tied_embeddings:
-            self.output_proj = torch.nn.Linear(d_model, embedder.num_embeddings)
 
     def _embed(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         # x: (B, N) int; mask: (B, N) bool with True = masked.
@@ -92,7 +87,7 @@ class MergeDNA(torch.nn.Module):
         local_sms: Sequence[torch.Tensor | None],
         latent_sms: Sequence[torch.Tensor | None],
     ) -> torch.Tensor:
-        # z: (B, K, D) -> (B, L, D) -> (B, N, D) -> (B, N, V) via tied weights or separate Linear.
+        # z: (B, K, D) -> (B, L, D) -> (B, N, D) -> (B, N, V) via the configured head.
         # Compose per-layer source matrices into a single cumulative S for each module so the
         # decoders can run at fixed length and unmerge once at their boundary, mirroring the
         # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (papers/MergeDNA_notes.md:75). All-None lists mean
@@ -110,10 +105,7 @@ class MergeDNA(torch.nn.Module):
             counts_at_K = None
         z = self.latent_decoder(z, source_matrix=S_latent, counts=counts_at_K)
         z = self.local_decoder(z, source_matrix=S_local, counts=counts_at_L)
-        # Tied (G2 default) reuses the embedder weight; untied uses a learned linear projection.
-        if self.tied_embeddings:
-            return z @ self.embedder.weight.T  # (B, N, V)
-        return self.output_proj(z)  # (B, N, V)
+        return self.head(z)  # (B, N, V)  # (B, N, V)
 
     def forward(
         self,
