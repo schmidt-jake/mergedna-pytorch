@@ -1,5 +1,6 @@
 """The full MergeDNA model: local encoder -> latent encoder -> latent decoder -> local decoder."""
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -21,15 +22,19 @@ class MergeDNA(torch.nn.Module):
         self.latent_encoder = latent_encoder
         self.latent_decoder = latent_decoder
         self.local_decoder = local_decoder
+        # Learnable [MASK] embedding for AMTM (gap C1). Kept separate from the base vocabulary
+        # so the tied output projection (z @ embedder.weight.T) still emits A/C/G/T logits only.
+        d_model = embedder.embedding_dim
+        self.mask_embedding = torch.nn.Parameter(torch.randn(d_model) / math.sqrt(d_model))
 
     def _embed(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         # x: (B, N) int; mask: (B, N) bool with True = masked.
         z = self.embedder(x)  # (B, N, D)
         if mask is not None:
-            # Zero the BASE embedding only — PE is added afterwards so masked positions stay
-            # distinguishable to the encoder (otherwise self-attention is permutation-equivariant
-            # and every masked position would receive the same prediction).
-            z = z * (~mask).unsqueeze(-1)
+            # Replace masked positions with the learnable [MASK] embedding so the encoder gets a
+            # consistent, learnable signal at masked positions instead of a zero vector. PE is
+            # added afterwards so positional information is preserved (gap C1).
+            z = torch.where(mask.unsqueeze(-1), self.mask_embedding.to(z.dtype), z)
         z = z + self._sinusoidal_pe(z.size(-2), z.size(-1), device=z.device, dtype=z.dtype)
         return z
 
