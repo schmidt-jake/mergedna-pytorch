@@ -8,22 +8,31 @@ import torch
 class Tokenizer:
     """Maps single-character symbols to integer ids.
 
-    Built for DNA — `Tokenizer.dna()` is the standard A/C/G/T → 0/1/2/3 map with ambiguity codes
-    (N, R, Y, …) silently dropped. The general constructor accepts any vocabulary; pass
-    `skip_unknown=False` to raise on out-of-vocab characters instead of dropping them.
+    Built for DNA — `Tokenizer.dna()` is the standard A/C/G/T → 0/1/2/3 map. It upper-cases its
+    input (so `a/c/g/t` are accepted as well) and silently drops ambiguity codes (N, R, Y, …).
+    The general constructor accepts any vocabulary; pass `skip_unknown=False` to raise on
+    out-of-vocab characters instead of dropping them, and `upper=True` to upper-case input
+    before look-up.
     """
 
-    def __init__(self, vocab: list[str], *, skip_unknown: bool = False) -> None:
+    def __init__(self, vocab: list[str], *, skip_unknown: bool = False, upper: bool = False) -> None:
         self.vocab = vocab
         self._index = {ch: i for i, ch in enumerate(vocab)}
         self.skip_unknown = skip_unknown
+        self.upper = upper
 
     @classmethod
     def dna(cls) -> "Tokenizer":
-        """Standard DNA tokenizer: A=0, C=1, G=2, T=3; ambiguity codes are dropped."""
-        return cls(vocab=["A", "C", "G", "T"], skip_unknown=True)
+        """Standard DNA tokenizer: A=0, C=1, G=2, T=3.
+
+        Upper-cases input so `a/c/g/t` are folded onto `A/C/G/T`; ambiguity codes (and any other
+        out-of-vocab character) are dropped silently.
+        """
+        return cls(vocab=["A", "C", "G", "T"], skip_unknown=True, upper=True)
 
     def __call__(self, x: str) -> torch.Tensor:
+        if self.upper:
+            x = x.upper()
         if self.skip_unknown:
             ids = [self._index[ch] for ch in x if ch in self._index]
         else:

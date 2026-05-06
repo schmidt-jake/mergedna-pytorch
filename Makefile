@@ -35,8 +35,7 @@ $(TEST_DNA_TXT):
 	@mkdir -p $(TEST_DATA_DIR)
 	@echo "Downloading $(TEST_GENOME_GENOME) $(TEST_GENOME_CHROM):$(TEST_GENOME_START)-$(TEST_GENOME_END) from UCSC..."
 	@curl -fsSL 'https://api.genome.ucsc.edu/getData/sequence?genome=$(TEST_GENOME_GENOME);chrom=$(TEST_GENOME_CHROM);start=$(TEST_GENOME_START);end=$(TEST_GENOME_END)' \
-	  | sed -nE 's/.*"dna":[[:space:]]*"([A-Za-z]+)".*/\1/p' \
-	  | tr '[:lower:]' '[:upper:]' > $@
+	  | sed -nE 's/.*"dna":[[:space:]]*"([A-Za-z]+)".*/\1/p' > $@
 	@echo "Wrote $@ ($$(wc -c < $@) bytes)"
 
 update:
