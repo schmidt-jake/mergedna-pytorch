@@ -10,6 +10,7 @@ Includes:
 - local top-k (MergeDNA)
 """
 
+import functools
 import math
 from collections.abc import Callable
 
@@ -181,6 +182,21 @@ class LocalAllToAll:
         self.window_size = window_size
         self.r_dist = r_dist
 
+    @staticmethod
+    @functools.lru_cache(maxsize=64)
+    def _windowed_pair_indices(
+        num_windows: int, window_size: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Per-window (i, j) tril pair list, then offset by each window's base index. Avoids the
+        # O(S²) full tril allocation in the original implementation — we go straight to the
+        # O(S·W) candidate set used by the paper's local-window merge primitive.
+        i_win, j_win = torch.tril_indices(window_size, window_size, offset=-1, device=device, dtype=torch.long)
+        # P_w = window_size * (window_size - 1) // 2 pairs per window.
+        offsets = (torch.arange(num_windows, device=device, dtype=torch.long) * window_size).unsqueeze(-1)
+        i = (i_win.unsqueeze(0) + offsets).flatten()  # (num_windows * P_w,)
+        j = (j_win.unsqueeze(0) + offsets).flatten()
+        return i, j
+
     def __call__(
         self,
         x: torch.Tensor,  # (..., S, D)
@@ -188,11 +204,11 @@ class LocalAllToAll:
         r: int | None = None,
     ) -> torch.Tensor:
         S = x.size(-2)
-        i, j = torch.tril_indices(S, S, offset=-1, device=x.device, dtype=torch.long)  # J = S * (S - 1) // 2
-        # Restrict to within-window pairs; J' = (S/W) * W*(W-1)/2.
-        same_window = (i // self.window_size) == (j // self.window_size)
-        i, j = i[same_window], j[same_window]
-        scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J')
+        if S % self.window_size != 0:
+            raise ValueError(f"sequence length S={S} must be a multiple of window_size={self.window_size}")
+        num_windows = S // self.window_size
+        i, j = self._windowed_pair_indices(num_windows, self.window_size, x.device)
+        scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., num_windows * P_w)
         if r is None:
             if self.r_dist is None:
                 raise ValueError("LocalAllToAll requires either an `r_dist` at construction or `r=` at call time")
