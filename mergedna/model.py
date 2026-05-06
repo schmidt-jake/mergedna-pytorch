@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
+from mergedna import sampling
 from mergedna.nn import merge as merge_ops
 
 
@@ -87,9 +88,9 @@ class MergeDNA(torch.nn.Module):
         n = z.size(-2)
         r_schedule: list[int] | None = None
         if local_merge:
-            target_l = self._sample_target_l(n, device=z.device)
+            target_l = sampling.sample_compression_target_l(n, device=z.device)
             num_local_layers = len(getattr(self.local_encoder, "layers", []))
-            r_schedule = self._uniform_r_schedule(n, target_l, num_layers=num_local_layers)
+            r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers)
         # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
         z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge, r_schedule=r_schedule)
         z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=latent_merge)
@@ -167,8 +168,8 @@ class MergeDNA(torch.nn.Module):
         with torch.no_grad():
             z_p2 = self._embed(x)
             num_local_layers = len(getattr(self.local_encoder, "layers", []))
-            r_schedule_p2 = self._uniform_r_schedule(
-                N, self._sample_target_l(N, device=z_p2.device), num_layers=num_local_layers
+            r_schedule_p2 = sampling.uniform_r_schedule(
+                N, sampling.sample_compression_target_l(N, device=z_p2.device), num_layers=num_local_layers
             )
             z_l_p2, local_sms_p2, counts_l_p2 = self.local_encoder(z_p2, merge_tokens=True, r_schedule=r_schedule_p2)
         z_k_p2, latent_sms_p2, _ = self.latent_encoder(z_l_p2, counts=counts_l_p2, merge_tokens=True)
@@ -198,46 +199,15 @@ class MergeDNA(torch.nn.Module):
         """
         S_local = merge_ops.compose(local_sms)  # (B, L, N) bool
         S_latent = merge_ops.compose(latent_sms)  # (B, K, L) bool
-        B, L, _ = S_local.shape
+        L = S_local.size(-2)
 
         # g_i = number of L-tokens that merged into latent token i; clamp to avoid /0.
         g = S_latent.sum(dim=-1).clamp_min(1).float()  # (B, K)
         l_to_k = S_latent.int().argmax(dim=-2)  # (B, L)
-        weights = (1.0 / g).gather(dim=-1, index=l_to_k)  # (B, L); per-L-token mask probability ∝ 1/g
+        weights = (1.0 / g).gather(dim=-1, index=l_to_k)  # (B, L); per-L-token mask prob ∝ 1/g
 
-        # Sample `k` L-token indices per batch row, weighted by 1/g, without replacement. Falls
-        # back to S_latent.size(-2) when caller doesn't provide k (paper-spec default).
         num_samples = k if k is not None else S_latent.size(-2)
-        num_samples = max(1, min(L, num_samples))
-        sampled = torch.multinomial(weights, num_samples=num_samples, replacement=False)  # (B, k)
-        mask_l = torch.zeros(B, L, dtype=torch.bool, device=S_local.device)
-        mask_l.scatter_(dim=-1, index=sampled, value=True)  # (B, L)
-
+        num_samples = max(1, min(L, num_samples))  # local clamp; sampling.sample_amtm_mask raises otherwise.
+        mask_l = sampling.sample_amtm_mask(weights, k=num_samples)  # (B, L) bool
         # Lift M_L to base level: each base inherits the mask flag of its L-token.
-        n_to_l = S_local.int().argmax(dim=-2)  # (B, N)
-        return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)  # (B, N)
-
-    @staticmethod
-    def _sample_target_l(n: int, *, device: torch.device | None = None) -> int:
-        """Sample a target post-local-encoder length L from Normal(n/2, 0.05·n), clipped to [0.4n, 0.6n].
-
-        Matches the paper's variable-rate compression sampler (papers/MergeDNA_notes.md:39, 158).
-        Replaces the per-layer `r_dist.sample()` path so the cumulative compression has a global
-        target instead of being a product of independent layer-wise samples.
-        """
-        sample = float(torch.normal(mean=n / 2.0, std=0.05 * n, size=(), device=device).item())
-        return int(round(max(0.4 * n, min(0.6 * n, sample))))
-
-    @staticmethod
-    def _uniform_r_schedule(n: int, target_l: int, *, num_layers: int) -> list[int]:
-        """Distribute `n − target_l` reductions across `num_layers` uniformly.
-
-        Remainder lands on the first layer so cumulative L hits the target exactly. Caller is
-        responsible for passing this to `TransformerEncoder.forward(r_schedule=...)`.
-        """
-        if num_layers <= 0:
-            raise ValueError(f"{num_layers=} must be ≥ 1")
-        total_r = max(0, n - target_l)
-        per_layer = total_r // num_layers
-        rem = total_r - per_layer * num_layers
-        return [per_layer + rem] + [per_layer] * (num_layers - 1)
+        return merge_ops.project_mask(mask_l, S_local)  # (B, N)  # (B, N)  # (B, N)
