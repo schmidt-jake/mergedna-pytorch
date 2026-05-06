@@ -1,0 +1,58 @@
+[project]
+name = "prima-mente-homework"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["torch"]
+
+
+[dependency-groups]
+dev = ["pre-commit", "pytest>=9", "ruff", "ty"]
+
+[build-system]
+build-backend = "uv_build"
+requires = ["uv_build"]
+
+[tool.uv]
+package = true
+
+[tool.uv.build-backend]
+module-root = ""
+module-name = "mergedna"
+
+[tool.ruff]
+fix = true
+line-length = 120
+src = ["clover_homework", "scripts", "tests"]
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["D100", "D103", "F722", "N803", "N806", "N812", "S311"]
+per-file-ignores = { "tests/**/*_test.py" = ["S101", "D102"] }
+select = [
+    "BLE",
+    "C90",
+    "D",
+    "E",
+    "F",
+    "I",
+    "N",
+    "NPY",
+    "PD",
+    "PGH",
+    "S",
+    "UP",
+    "W",
+]
+unfixable = ["F401"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pytest.ini_options]
+addopts = "-s --tb=long"
+log_cli = true
+log_cli_format = "%(asctime)s %(processName)s %(levelname)s %(name)s %(pathname)s:%(lineno)d %(message)s"
+log_cli_level = "DEBUG"
+testpaths = ["tests"]
