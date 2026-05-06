@@ -39,6 +39,15 @@ def dna_tokens() -> torch.Tensor:
 _LOCAL_WINDOW_SIZE = 16
 
 
+def _grouping_dim(d_model: int) -> int:
+    """DTEM-style decoupled grouping projection dim d' << D (papers/DTEM_notes.md:104-113).
+
+    DTEM uses 64 for ViT-S/B (D=384/768) and 128 for ViT-L (D=1024). For the small test
+    config (D=64) we use 16, keeping the same ~D/4 ratio.
+    """
+    return max(16, d_model // 4)
+
+
 def _build_model(d_model: int, num_heads: int) -> MergeDNA:
     return MergeDNA(
         embedder=torch.nn.Embedding(4, d_model),
@@ -67,7 +76,7 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     torch.nn.GELU(),
                     torch.nn.Linear(d_model * 4, d_model),
                 ),
-                merge_proj=torch.nn.Linear(d_model, out_features=d_model),
+                merge_proj=torch.nn.Linear(d_model, _grouping_dim(d_model)),
             ),
             num_layers=2,
         ),
@@ -86,7 +95,7 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     torch.nn.GELU(),
                     torch.nn.Linear(d_model * 4, d_model),
                 ),
-                merge_proj=torch.nn.Linear(d_model, out_features=d_model),
+                merge_proj=torch.nn.Linear(d_model, _grouping_dim(d_model)),
             ),
             num_layers=2,
         ),

@@ -51,7 +51,8 @@ def _make_layer(d: int, *, device: torch.device | None = None) -> TransformerEnc
         attention=_RecordingAttention(d),
         token_merger=M.Bipartite(),
         mlp=torch.nn.Linear(d, d),
-        merge_proj=torch.nn.Linear(d, d),
+        # Decoupled grouping projection at d' << D (gap A4, papers/DTEM_notes.md:49-52).
+        merge_proj=torch.nn.Linear(d, max(d // 2, 1)),
     )
     if device is not None:
         layer = layer.to(device)
