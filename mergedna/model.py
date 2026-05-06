@@ -103,9 +103,23 @@ class MergeDNA(torch.nn.Module):
         z, local_sms, latent_sms, _ = self._encode(z, local_merge=local_merge, latent_merge=latent_merge)
         return self._decode(z, local_sms, latent_sms)
 
-    def compute_loss(self, x: torch.Tensor, *, lambda_latent: float = 0.25) -> torch.Tensor:
-        """Total pre-training loss: L_MTR + λ · L'_MTR + L_AMTM (paper eq. with λ=0.25)."""
+    def compute_loss(
+        self,
+        x: torch.Tensor,
+        *,
+        lambda_latent: float = 0.25,
+        mask_ratio: float = 0.15,
+    ) -> torch.Tensor:
+        """Total pre-training loss: L_MTR + λ · L'_MTR + L_AMTM (paper eq. with λ=0.25).
+
+        `mask_ratio` controls the AMTM masking budget (gap C3): we mask
+        `K = max(1, round(mask_ratio * N))` base positions per sequence, weighted by the
+        1/group-size rule from `papers/MergeDNA_notes.md:175-186`. Decoupling K from the latent
+        merge depth means the mask budget is no longer ~N/8 with two halving latent layers; it's
+        a free hyperparameter sitting at the standard MLM value.
+        """
         targets = x.long()  # F.cross_entropy rejects int32
+        N = x.size(-1)
 
         # Pass 1: L_MTR — local merging only; full reconstruction CE.
         z = self._embed(x)
@@ -122,7 +136,8 @@ class MergeDNA(torch.nn.Module):
         L_mtr_prime = F.cross_entropy(logits_p2.transpose(1, 2), targets)
 
         # Pass 3: L_AMTM — adaptive masked, no merging anywhere; CE only on masked positions.
-        mask_n = self._sample_amtm_mask(local_sms_p2, latent_sms_p2)  # (B, N) bool
+        k = max(1, round(mask_ratio * N))
+        mask_n = self._sample_amtm_mask(local_sms_p2, latent_sms_p2, k=k)  # (B, N) bool
         logits_p3 = self.forward(x, local_merge=False, latent_merge=False, mask=mask_n)
         L_amtm = F.cross_entropy(logits_p3[mask_n], targets[mask_n])
 
@@ -132,30 +147,35 @@ class MergeDNA(torch.nn.Module):
         self,
         local_sms: Sequence[torch.Tensor | None],
         latent_sms: Sequence[torch.Tensor | None],
+        *,
+        k: int | None = None,
     ) -> torch.Tensor:
         """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule.
 
         Pass-2 always merges, so both lists must be all-non-None; `_compose_source_matrices` raises
-        otherwise.
+        otherwise. `k` controls how many L-tokens are masked per sequence (gap C3); when `None`,
+        defaults to `S_latent.size(-2)` (the original paper-spec coupling to latent depth).
         """
         S_local = self._compose_source_matrices(local_sms)  # (B, L, N) bool
         S_latent = self._compose_source_matrices(latent_sms)  # (B, K, L) bool
         B, L, _ = S_local.shape
-        K = S_latent.size(-2)
 
         # g_i = number of L-tokens that merged into latent token i; clamp to avoid /0.
         g = S_latent.sum(dim=-1).clamp_min(1).float()  # (B, K)
         l_to_k = S_latent.int().argmax(dim=-2)  # (B, L)
         weights = (1.0 / g).gather(dim=-1, index=l_to_k)  # (B, L); per-L-token mask probability ∝ 1/g
 
-        # Sample K L-token indices per batch row, weighted by 1/g, without replacement.
-        sampled = torch.multinomial(weights, num_samples=K, replacement=False)  # (B, K)
+        # Sample `k` L-token indices per batch row, weighted by 1/g, without replacement. Falls
+        # back to S_latent.size(-2) when caller doesn't provide k (paper-spec default).
+        num_samples = k if k is not None else S_latent.size(-2)
+        num_samples = max(1, min(L, num_samples))
+        sampled = torch.multinomial(weights, num_samples=num_samples, replacement=False)  # (B, k)
         mask_l = torch.zeros(B, L, dtype=torch.bool, device=S_local.device)
         mask_l.scatter_(dim=-1, index=sampled, value=True)  # (B, L)
 
         # Lift M_L to base level: each base inherits the mask flag of its L-token.
         n_to_l = S_local.int().argmax(dim=-2)  # (B, N)
-        return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)
+        return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)  # (B, N)
 
     @staticmethod
     def _compose_source_matrices(sms: Sequence[torch.Tensor | None]) -> torch.Tensor:
