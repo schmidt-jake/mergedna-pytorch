@@ -76,13 +76,26 @@ def _one_hot_source_matrix(assignment: torch.Tensor, L: int) -> torch.Tensor:
 
 class Bipartite:
     def __init__(
-        self, metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1)
+        self,
+        r: int | None = None,
+        metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
+        """Bipartite Soft Matching merger from ToMe (`papers/ToMe_notes.md:51-60`).
+
+        `r` is the number of A→B merges per call. When `None` (default), every A-token merges
+        into its best B-match — output length is `Sb` (≈ S/2). When set, only the top-`r`
+        A-tokens (by best-B-match similarity) merge; non-merging A-tokens occupy fresh output
+        slots and total length is `Sa + Sb − r`. `r` is also accepted as a per-call kwarg via
+        `__call__`, which overrides the constructor value.
+        """
         self.metric = metric
+        self.r = r
 
     def __call__(
         self,
         x: torch.Tensor,  # (..., S, D)
+        *,
+        r: int | None = None,
     ) -> torch.Tensor:
         """Adapted from https://github.com/facebookresearch/ToMe/blob/main/tome/merge.py.
 
@@ -93,15 +106,30 @@ class Bipartite:
         *B, S, _ = x.shape
         a = x[..., 0::2, :]  # original positions 0, 2, 4, ...
         b = x[..., 1::2, :]  # original positions 1, 3, 5, ...
-        Sb = b.size(-2)
+        Sa, Sb = a.size(-2), b.size(-2)
         scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (..., Sa, Sb)
-        _, a_to_b = scores.max(dim=-1)  # (..., Sa) — for each A-token, the B-slot it merges into
-        # n_to_l is indexed by ORIGINAL position 0..S-1: even positions take their A->B match,
+        score_per_a, a_to_b = scores.max(dim=-1)  # (..., Sa) each
+        effective_r = r if r is not None else self.r
+        if effective_r is None or effective_r >= Sa:
+            # Default ToMe-on-ViT behaviour: every A-token merges into its best B-match.
+            L = Sb
+            a_slots = a_to_b
+        else:
+            effective_r = max(0, effective_r)
+            # Top-`r` A-tokens by best-B-match score merge; the rest take fresh slots in [Sb, L).
+            _, top_a = score_per_a.topk(effective_r, dim=-1)  # (..., r)
+            merge_mask = torch.zeros(*B, Sa, dtype=torch.bool, device=x.device)
+            merge_mask.scatter_(-1, top_a, True)
+            # Non-merging A-tokens get sequential slots starting at Sb.
+            non_merge_rank = (~merge_mask).long().cumsum(dim=-1) - 1  # (..., Sa)
+            a_slots = torch.where(merge_mask, a_to_b, Sb + non_merge_rank)
+            L = Sb + (Sa - effective_r)
+        # n_to_l is indexed by ORIGINAL position 0..S-1: even positions take their A-slot,
         # odd positions take their own slot l in [0, Sb).
-        n_to_l = a_to_b.new_empty(*B, S)
-        n_to_l[..., 0::2] = a_to_b
+        n_to_l = a_slots.new_empty(*B, S)
+        n_to_l[..., 0::2] = a_slots
         n_to_l[..., 1::2] = torch.arange(Sb, device=x.device).expand(*B, Sb)
-        return _one_hot_source_matrix(n_to_l, L=Sb)
+        return _one_hot_source_matrix(n_to_l, L=L)
 
 
 def _topk_merge_source_matrix_from_pairs(

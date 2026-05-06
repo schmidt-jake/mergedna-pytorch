@@ -341,6 +341,42 @@ class TestBipartite:
                 assert sm[b, k, 2 * k + 1], f"b-token at pos {2 * k + 1} not at slot {k}"  # b-tokens at their own l
 
 
+# ---------- Bipartite r= parameter (gap A5) ----------
+
+
+class TestBipartiteR:
+    @pytest.mark.parametrize("r", [0, 1, 2, 3])
+    def test_output_length_with_r(self, device, r):
+        # With S=8, alternating gives Sa=Sb=4. L = Sb + (Sa - r) = 8 - r.
+        D, S = 4, 8
+        x = torch.randn(2, S, D, device=device)
+        sm = M.Bipartite(r=r)(x)
+        _validate_sm(sm, expected_shape=(2, S - r, S))
+
+    def test_r_zero_is_identity_assignment(self, device):
+        # No A-token merges; every original column maps to a unique slot.
+        D, S = 4, 8
+        x = torch.randn(2, S, D, device=device)
+        sm = M.Bipartite(r=0)(x)
+        # Every column has exactly one True; every row also has exactly one True (no group > 1).
+        assert (sm.int().sum(dim=-2) == 1).all()
+        assert (sm.int().sum(dim=-1) == 1).all()
+
+    def test_call_kwarg_overrides_constructor(self, device):
+        D, S = 4, 8
+        x = torch.randn(2, S, D, device=device)
+        # Constructor says r=4 (default ToMe halving), call kwarg says r=1.
+        sm = M.Bipartite(r=4)(x, r=1)
+        _validate_sm(sm, expected_shape=(2, S - 1, S))
+
+    def test_default_r_full_halving(self, device):
+        D, S = 4, 8
+        x = torch.randn(2, S, D, device=device)
+        sm = M.Bipartite()(x)
+        # No r → every A-token merges; L = Sb = S/2.
+        _validate_sm(sm, expected_shape=(2, S // 2, S))
+
+
 class TestLocalAllToAll:
     def test_only_within_window_merges(self, device):
         W, S = 4, 16  # 4 windows of size 4
