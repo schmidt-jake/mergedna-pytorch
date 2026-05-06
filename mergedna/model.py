@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from mergedna import sampling
 from mergedna.nn import merge as merge_ops
+from mergedna.utils import SinusoidalPE
 
 
 class MergeDNA(torch.nn.Module):
@@ -39,6 +40,7 @@ class MergeDNA(torch.nn.Module):
         self.pe_mode = pe_mode
         self.tied_embeddings = tied_embeddings
         self.embedder = embedder
+        self.pos_emb = SinusoidalPE()  # made pluggable in reconcile #5
         self.local_encoder = local_encoder
         self.latent_encoder = latent_encoder
         self.latent_decoder = latent_decoder
@@ -58,20 +60,8 @@ class MergeDNA(torch.nn.Module):
             # consistent, learnable signal at masked positions instead of a zero vector. PE is
             # added afterwards so positional information is preserved (gap C1).
             z = torch.where(mask.unsqueeze(-1), self.mask_embedding.to(z.dtype), z)
-        z = z + self._sinusoidal_pe(z.size(-2), z.size(-1), device=z.device, dtype=z.dtype)
+        z = z + self.pos_emb(z)
         return z
-
-    @staticmethod
-    def _sinusoidal_pe(seq_len: int, d_model: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        """Standard Vaswani-style sinusoidal positional encoding (N, D)."""
-        pos = torch.arange(seq_len, device=device, dtype=dtype).unsqueeze(-1)  # (N, 1)
-        i_half = torch.arange(d_model // 2, device=device, dtype=dtype)  # (D/2,)
-        inv_freq = 10_000.0 ** (-2.0 * i_half / d_model)  # (D/2,)
-        angles = pos * inv_freq  # (N, D/2)
-        pe = torch.empty(seq_len, d_model, device=device, dtype=dtype)
-        pe[:, 0::2] = angles.sin()
-        pe[:, 1::2] = angles.cos()
-        return pe
 
     def _encode(
         self, z: torch.Tensor, *, local_merge: bool, latent_merge: bool
