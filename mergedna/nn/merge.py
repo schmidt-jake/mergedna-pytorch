@@ -103,18 +103,28 @@ def _topk_merge_source_matrix_from_pairs(
 
 class AllToAll:
     def __init__(
-        self, metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1)
+        self,
+        r_dist: torch.distributions.Distribution | None = None,
+        metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
         self.metric = metric
+        self.r_dist = r_dist
 
     def __call__(
         self,
         x: torch.Tensor,  # (..., N, D)
-        r: int,
+        *,
+        r: int | None = None,
     ) -> torch.Tensor:
         N = x.size(-2)
         i, j = torch.tril_indices(N, N, offset=-1, device=x.device, dtype=torch.long)  # J = N * (N - 1) // 2
         scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J)
+        if r is None:
+            if self.r_dist is None:
+                raise ValueError("AllToAll requires either an `r_dist` at construction or `r=` at call time")
+            r = max(1, min(N - 1, int(self.r_dist.sample().item() * N)))
+        else:
+            r = max(1, min(N - 1, r))
         return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=N)
 
 
@@ -122,15 +132,18 @@ class LocalAllToAll:
     def __init__(
         self,
         window_size: int,
+        r_dist: torch.distributions.Distribution | None = None,
         metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
         self.metric = metric
         self.window_size = window_size
+        self.r_dist = r_dist
 
     def __call__(
         self,
         x: torch.Tensor,  # (..., S, D)
-        r: int,
+        *,
+        r: int | None = None,
     ) -> torch.Tensor:
         S = x.size(-2)
         i, j = torch.tril_indices(S, S, offset=-1, device=x.device, dtype=torch.long)  # J = S * (S - 1) // 2
@@ -138,4 +151,13 @@ class LocalAllToAll:
         same_window = (i // self.window_size) == (j // self.window_size)
         i, j = i[same_window], j[same_window]
         scores = self.metric(x.index_select(-2, i), x.index_select(-2, j))  # (..., J')
+        if r is None:
+            if self.r_dist is None:
+                raise ValueError("LocalAllToAll requires either an `r_dist` at construction or `r=` at call time")
+            # The clamp keeps L = S - r ∈ [⌈S/4⌉, ⌈3S/4⌉] (within the paper's "L ∈ [0.4N, 0.6N]"
+            # spirit) so stacked layers don't collapse the sequence below the next module's needs.
+            r_min, r_max = max(1, S // 4), max(1, S - max(2, S // 4))
+            r = max(r_min, min(r_max, int(self.r_dist.sample().item() * S)))
+        else:
+            r = max(1, min(S - 1, r))
         return _topk_merge_source_matrix_from_pairs(scores, i, j, r=r, S=S)

@@ -1,41 +1,129 @@
 """The full MergeDNA model: local encoder -> latent encoder -> latent decoder -> local decoder."""
 
 import torch
-
-
-class LocalEncoder(torch.nn.Module):
-    def __init__(self, embed: torch.nn.Embedding, window_size: int, encoder: torch.nn.Module):
-        super().__init__()
-        self.embed = embed
-        self.window_size = window_size
-        self.encoder = encoder
-
-    def forward(
-        self,
-        x: torch.Tensor,  # (B, S)
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = self.embed(x)  # (B, S, D)
-        x = x.unflatten(-2, (self.window_size, -1))  # (B, W, S//W, D)
-        x, source_matrix = self.encoder(x)
-        return x, source_matrix
+import torch.nn.functional as F
 
 
 class MergeDNA(torch.nn.Module):
     def __init__(
         self,
+        embedder: torch.nn.Embedding,
         local_encoder: torch.nn.Module,
         latent_encoder: torch.nn.Module,
         latent_decoder: torch.nn.Module,
         local_decoder: torch.nn.Module,
     ):
         super().__init__()
+        self.embedder = embedder
         self.local_encoder = local_encoder
         self.latent_encoder = latent_encoder
         self.latent_decoder = latent_decoder
         self.local_decoder = local_decoder
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        local_features = self.local_encoder(x)
-        latent_features = self.latent_encoder(local_features)
-        decoded_latent = self.latent_decoder(latent_features)
-        return self.local_decoder(decoded_latent)
+    def _embed(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        # x: (B, N) int; mask: (B, N) bool with True = masked.
+        z = self.embedder(x)  # (B, N, D)
+        if mask is not None:
+            # Zero the BASE embedding only — PE is added afterwards so masked positions stay
+            # distinguishable to the encoder (otherwise self-attention is permutation-equivariant
+            # and every masked position would receive the same prediction).
+            z = z * (~mask).unsqueeze(-1)
+        z = z + self._sinusoidal_pe(z.size(-2), z.size(-1), device=z.device, dtype=z.dtype)
+        return z
+
+    @staticmethod
+    def _sinusoidal_pe(seq_len: int, d_model: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Standard Vaswani-style sinusoidal positional encoding (N, D)."""
+        pos = torch.arange(seq_len, device=device, dtype=dtype).unsqueeze(-1)  # (N, 1)
+        i_half = torch.arange(d_model // 2, device=device, dtype=dtype)  # (D/2,)
+        inv_freq = 10_000.0 ** (-2.0 * i_half / d_model)  # (D/2,)
+        angles = pos * inv_freq  # (N, D/2)
+        pe = torch.empty(seq_len, d_model, device=device, dtype=dtype)
+        pe[:, 0::2] = angles.sin()
+        pe[:, 1::2] = angles.cos()
+        return pe
+
+    def _encode(
+        self, z: torch.Tensor, *, local_merge: bool, latent_merge: bool
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+        # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
+        z, local_sms = self.local_encoder(z, merge_tokens=local_merge)
+        z, latent_sms = self.latent_encoder(z, merge_tokens=latent_merge)
+        return z, local_sms, latent_sms
+
+    def _decode(self, z: torch.Tensor, local_sms: list[torch.Tensor], latent_sms: list[torch.Tensor]) -> torch.Tensor:
+        # z: (B, K, D) -> (B, L, D) -> (B, N, D) -> (B, N, V) via tied weights.
+        z = self.latent_decoder(z, latent_sms)
+        z = self.local_decoder(z, local_sms)
+        return z @ self.embedder.weight.T  # (B, N, V)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        local_merge: bool = True,
+        latent_merge: bool = False,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # x: (B, N) int -> logits: (B, N, V).
+        z = self._embed(x, mask)
+        z, local_sms, latent_sms = self._encode(z, local_merge=local_merge, latent_merge=latent_merge)
+        return self._decode(z, local_sms, latent_sms)
+
+    def compute_loss(self, x: torch.Tensor, *, lambda_latent: float = 0.25) -> torch.Tensor:
+        """Total pre-training loss: L_MTR + λ · L'_MTR + L_AMTM (paper eq. with λ=0.25)."""
+        targets = x.long()  # F.cross_entropy rejects int32
+
+        # Pass 1: L_MTR — local merging only; full reconstruction CE.
+        z = self._embed(x)
+        z_l, local_sms_p1, latent_sms_p1 = self._encode(z, local_merge=True, latent_merge=False)
+        logits_p1 = self._decode(z_l, local_sms_p1, latent_sms_p1)  # (B, N, V)
+        L_mtr = F.cross_entropy(logits_p1.transpose(1, 2), targets)
+
+        # Pass 2: L'_MTR — latent merging too; φ frozen (no_grad through embedder + local encoder).
+        with torch.no_grad():
+            z_p2 = self._embed(x)
+            z_l_p2, local_sms_p2 = self.local_encoder(z_p2, merge_tokens=True)
+        z_k_p2, latent_sms_p2 = self.latent_encoder(z_l_p2, merge_tokens=True)
+        logits_p2 = self._decode(z_k_p2, local_sms_p2, latent_sms_p2)
+        L_mtr_prime = F.cross_entropy(logits_p2.transpose(1, 2), targets)
+
+        # Pass 3: L_AMTM — adaptive masked, no merging anywhere; CE only on masked positions.
+        mask_n = self._sample_amtm_mask(local_sms_p2, latent_sms_p2)  # (B, N) bool
+        logits_p3 = self.forward(x, local_merge=False, latent_merge=False, mask=mask_n)
+        L_amtm = F.cross_entropy(logits_p3[mask_n], targets[mask_n])
+
+        return L_mtr + lambda_latent * L_mtr_prime + L_amtm
+
+    def _sample_amtm_mask(self, local_sms: list[torch.Tensor], latent_sms: list[torch.Tensor]) -> torch.Tensor:
+        """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule."""
+        S_local = self._compose_source_matrices(local_sms)  # (B, L, N) bool
+        S_latent = self._compose_source_matrices(latent_sms)  # (B, K, L) bool
+        B, L, _ = S_local.shape
+        K = S_latent.size(-2)
+
+        # g_i = number of L-tokens that merged into latent token i; clamp to avoid /0.
+        g = S_latent.sum(dim=-1).clamp_min(1).float()  # (B, K)
+        l_to_k = S_latent.int().argmax(dim=-2)  # (B, L)
+        weights = (1.0 / g).gather(dim=-1, index=l_to_k)  # (B, L); per-L-token mask probability ∝ 1/g
+
+        # Sample K L-token indices per batch row, weighted by 1/g, without replacement.
+        sampled = torch.multinomial(weights, num_samples=K, replacement=False)  # (B, K)
+        mask_l = torch.zeros(B, L, dtype=torch.bool, device=S_local.device)
+        mask_l.scatter_(dim=-1, index=sampled, value=True)  # (B, L)
+
+        # Lift M_L to base level: each base inherits the mask flag of its L-token.
+        n_to_l = S_local.int().argmax(dim=-2)  # (B, N)
+        return mask_l.gather(dim=-1, index=n_to_l)  # (B, N)
+
+    @staticmethod
+    def _compose_source_matrices(sms: list[torch.Tensor]) -> torch.Tensor:
+        """Compose layer-wise source matrices into one (..., S_out, S_in) bool matrix.
+
+        Each S_l is bool with exactly one True per column (one-hot assignment), so the float matmul
+        of stacked S_l matrices is exact and the final .bool() recovers a valid source matrix.
+        """
+        out = sms[0].float()
+        for s in sms[1:]:
+            out = s.float() @ out
+        return out.bool()

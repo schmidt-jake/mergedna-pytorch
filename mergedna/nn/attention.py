@@ -1,7 +1,42 @@
+import inspect
 import math
 from collections.abc import Callable
 
 import torch
+
+# Python-introspectable signatures aren't available for some C builtins (e.g. SDPA), so we fall
+# back to a hand-maintained map of {fn -> kwarg names it accepts}. Only attention fns that may
+# legitimately receive extra kwargs from MergeDNA need entries here; the default empty set drops
+# all extras.
+_BUILTIN_ATTN_PARAMS: dict = {
+    torch.nn.functional.scaled_dot_product_attention: frozenset(
+        {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
+    ),
+}
+
+
+def proportional_sdpa(
+    q: torch.Tensor,  # (..., Hq, Sq, Eq)
+    k: torch.Tensor,  # (..., Hkv, Skv, Eq)
+    v: torch.Tensor,  # (..., Hkv, Skv, Ev)
+    counts: torch.Tensor | None = None,  # (..., Skv); None = no merging history (ones).
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Proportional attention kernel from ToMe.
+
+    `counts[..., j]` is how many original tokens have been merged into key/value position `j`;
+    proportional attention adds `log(counts)` to the pre-softmax logits to compensate. When
+    `counts` is `None` (e.g. attention before any merging has happened), this reduces to standard
+    scaled dot-product attention.
+    """
+    if scale is None:
+        scale = math.sqrt(q.size(-1))
+    logits = (q @ k.mT) / scale  # (..., H, Sq, Skv)
+    if counts is not None:
+        # counts: (..., Skv) -> broadcast over the head and query-position axes.
+        logits = logits + counts[..., None, None, :].log()
+    scores = logits.softmax(dim=-1)
+    return scores @ v
 
 
 class MultiHeadSelfAttention(torch.nn.Module):
@@ -25,6 +60,12 @@ class MultiHeadSelfAttention(torch.nn.Module):
         self.qkv_proj = qkv_proj
         self.num_heads = num_heads
         self.attention = attention
+        # Names of kwargs the attention fn accepts; lets callers blindly pass extras (e.g. `counts`
+        # for proportional_sdpa) and have us drop ones the underlying attention can't consume.
+        try:
+            self._attn_param_names = frozenset(inspect.signature(attention).parameters)
+        except (ValueError, TypeError):
+            self._attn_param_names = _BUILTIN_ATTN_PARAMS.get(attention, frozenset())
         self.q_norm = q_norm
         self.k_norm = k_norm
         self.out_proj = out_proj
@@ -87,8 +128,11 @@ class MultiHeadSelfAttention(torch.nn.Module):
 
     @torch.compiler.nested_compile_region
     def forward(self, x: torch.Tensor, **attn_kwargs) -> torch.Tensor:
-        """Compute self-attention; extra kwargs are forwarded to the attention function."""
+        """Compute self-attention; extra kwargs accepted by the attention fn are forwarded."""
         q, k, v = self.project_qkv(x)
+        # Drop any kwargs the underlying attention function doesn't accept (e.g. `counts` when the
+        # attention is plain SDPA).
+        attn_kwargs = {k_: v_ for k_, v_ in attn_kwargs.items() if k_ in self._attn_param_names}
         if self.q_norm is not None:
             q = self.q_norm(q)
         if self.k_norm is not None:

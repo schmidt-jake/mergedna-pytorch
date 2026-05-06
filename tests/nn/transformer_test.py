@@ -1,0 +1,232 @@
+"""Unit tests for `mergedna.nn.transformer`."""
+
+from typing import Any
+
+import pytest
+import torch
+from mergedna.nn import merge as M
+from mergedna.nn.transformer import TransformerEncoder, TransformerEncoderLayer
+
+# ---------- stub submodules ----------
+
+
+class _RecordingAttention(torch.nn.Module):
+    """Returns ``Linear(x)`` and remembers the kwargs it was last called with."""
+
+    def __init__(self, d: int) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(d, d)
+        self.last_kwargs: dict[str, Any] | None = None
+
+    def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        self.last_kwargs = kwargs
+        return self.linear(x)
+
+
+class _ZeroAttention(torch.nn.Module):
+    """Returns zeros — useful for isolating the merge / MLP path."""
+
+    def forward(self, x: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+        return torch.zeros_like(x)
+
+
+class _ZeroMLP(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros_like(x)
+
+
+class _LinearAttn(torch.nn.Module):
+    """Wraps a plain Linear so it can stand in for a self-attention sublayer."""
+
+    def __init__(self, m: torch.nn.Module) -> None:
+        super().__init__()
+        self.m = m
+
+    def forward(self, x: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+        return self.m(x)
+
+
+def _make_layer(d: int, *, device: torch.device | None = None) -> TransformerEncoderLayer:
+    layer = TransformerEncoderLayer(
+        attention=_RecordingAttention(d),
+        token_merger=M.Bipartite(),
+        mlp=torch.nn.Linear(d, d),
+        merge_proj=torch.nn.Linear(d, d),
+    )
+    if device is not None:
+        layer = layer.to(device)
+    return layer
+
+
+# ---------- TransformerEncoderLayer ----------
+
+
+class TestTransformerLayer:
+    @pytest.mark.parametrize("batch", [(2,), (2, 3)])
+    def test_shape(self, device, batch):
+        N, D = 8, 4
+        x = torch.randn(*batch, N, D, device=device)  # (*B, N, D)
+        layer = _make_layer(D, device=device)
+        out, sm = layer(x)
+        # Bipartite halves N -> L = N // 2.
+        assert out.shape == (*batch, N // 2, D)
+        assert sm.shape == (*batch, N // 2, N)
+        assert sm.dtype == torch.bool
+
+    def test_forward_matches_manual_composition(self, device):
+        """Pin the wiring: x -> +attn -> merge_proj -> token_merger -> merge -> +mlp."""
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)  # (B, N, D)
+        attn_lin = torch.nn.Linear(D, D).to(device)
+        proj = torch.nn.Linear(D, D).to(device)
+        mlp = torch.nn.Linear(D, D).to(device)
+        layer = TransformerEncoderLayer(
+            attention=_LinearAttn(attn_lin),
+            token_merger=M.Bipartite(),
+            mlp=mlp,
+            merge_proj=proj,
+        ).to(device)
+
+        out, sm = layer(x)
+
+        x_post_attn = x + attn_lin(x)  # (B, N, D)
+        expected_sm = M.Bipartite()(proj(x_post_attn))  # (B, L, N)
+        merged = M.merge(x_post_attn, expected_sm)  # (B, L, D)
+        expected_out = merged + mlp(merged)  # (B, L, D)
+        torch.testing.assert_close(out, expected_out)
+        torch.testing.assert_close(sm, expected_sm)
+
+    def test_attn_kwargs_pass_through(self, device):
+        """Layer-level kwargs must reach the attention sublayer verbatim."""
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        layer = _make_layer(D, device=device)
+        sentinel = object()
+        layer(x, foo=123, bar=sentinel)
+        assert layer.attention.last_kwargs == {"foo": 123, "bar": sentinel}
+
+    def test_returns_source_matrix_from_token_merger(self, device):
+        """The returned source matrix is exactly what the token_merger produced."""
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        proj = torch.nn.Linear(D, D).to(device)
+        layer = TransformerEncoderLayer(
+            attention=_ZeroAttention(),
+            token_merger=M.Bipartite(),
+            mlp=_ZeroMLP(),
+            merge_proj=proj,
+        ).to(device)
+        _, sm = layer(x)
+        # With zeroed attention, x is unchanged before merge_proj.
+        torch.testing.assert_close(sm, M.Bipartite()(proj(x)))
+
+    def test_autograd(self, device):
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device, requires_grad=True)
+        layer = _make_layer(D, device=device)
+        out, _ = layer(x)
+        out.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
+        # `merge_proj` is upstream of `Bipartite`'s argmax (non-differentiable), so it gets no grad.
+        # Differentiable params (attention, mlp) must receive finite grads.
+        for name, p in layer.named_parameters():
+            if name.startswith("merge_proj."):
+                continue
+            assert p.grad is not None, f"no grad for {name}"
+            assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+
+    def test_amp_autocast(self, device, autocast_dtypes, subtests):
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        layer = _make_layer(D, device=device)
+        for dtype in autocast_dtypes:
+            with subtests.test(dtype=str(dtype)):
+                with torch.autocast(device_type=device.type, dtype=dtype):
+                    out, sm = layer(x)
+                assert out.shape == (2, N // 2, D)
+                assert sm.shape == (2, N // 2, N)
+                assert sm.dtype == torch.bool
+                assert torch.isfinite(out).all()
+
+    def test_compile_no_graph_break(self, device):
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        layer = _make_layer(D, device=device)
+        compiled = torch.compile(layer, fullgraph=True, dynamic=False, backend="eager")
+        out_c, sm_c = compiled(x)
+        out_e, sm_e = layer(x)
+        torch.testing.assert_close(out_c, out_e)
+        torch.testing.assert_close(sm_c, sm_e)
+
+
+# ---------- TransformerEncoder ----------
+
+
+class TestTransformer:
+    def test_shape_stacks_merging(self, device):
+        # Each Bipartite layer halves N: 16 -> 8 -> 4.
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)  # (B, N, D)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
+        out, sms = block(x)
+        assert out.shape == (2, N // 4, D)
+        assert len(sms) == 2
+
+    def test_norm_is_applied(self, device):
+        D = 4
+        x = torch.randn(2, 8, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=1).to(device)
+        out_no_norm, _ = block(x)
+
+        class _AddOne(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + 1.0
+
+        block.norm = _AddOne()
+        out_with_norm, _ = block(x)
+        torch.testing.assert_close(out_with_norm, out_no_norm + 1.0)
+
+    def test_layers_are_independent_clones(self, device):
+        D = 4
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=3).to(device)
+        # `_get_clones` deep-copies, so each layer must own a distinct attention.linear weight tensor.
+        weights = [layer.attention.linear.weight for layer in block.layers]
+        for i in range(len(weights)):
+            for j in range(i + 1, len(weights)):
+                assert weights[i].data_ptr() != weights[j].data_ptr()
+
+    def test_autograd(self, device):
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device, requires_grad=True)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=2, norm=torch.nn.LayerNorm(D)).to(device)
+        out, _ = block(x)
+        out.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
+        # `merge_proj` feeds Bipartite's argmax (non-differentiable) — skip those params.
+        for name, p in block.named_parameters():
+            if ".merge_proj." in name:
+                continue
+            assert p.grad is not None, f"no grad for {name}"
+            assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+
+    def test_amp_autocast(self, device, autocast_dtypes, subtests):
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
+        for dtype in autocast_dtypes:
+            with subtests.test(dtype=str(dtype)):
+                with torch.autocast(device_type=device.type, dtype=dtype):
+                    out, _ = block(x)
+                assert out.shape == (2, N // 4, D)
+                assert torch.isfinite(out).all()
+
+    def test_compile_no_graph_break(self, device):
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
+        compiled = torch.compile(block, fullgraph=True, dynamic=False, backend="eager")
+        out_c, _ = compiled(x)
+        out_e, _ = block(x)
+        torch.testing.assert_close(out_c, out_e)

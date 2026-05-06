@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -5,31 +6,94 @@ import torch
 from mergedna.nn import merge
 
 
-class TransformerLayer(torch.nn.Module):
-    def __init__(self, attention: torch.nn.Module, token_merger: torch.nn.Module, mlp: torch.nn.Module) -> None:
-        """NOTE: the attention and MLP modules must perform their own layer normalization."""
+class TransformerEncoderLayer(torch.nn.Module):
+    def __init__(
+        self,
+        attention: torch.nn.Module,
+        token_merger: Callable[[torch.Tensor], torch.Tensor],
+        mlp: torch.nn.Module,
+        merge_proj: torch.nn.Module,
+    ) -> None:
+        """A MergeDNA-style transformer encoder layer that merges tokens between the attention and MLP sublayers.
+
+        NOTE: the attention and MLP modules must perform their own layer normalization.
+        """
         super().__init__()
         self.attention = attention
         self.token_merger = token_merger
         self.mlp = mlp
+        self.merge_proj = merge_proj
 
-    def forward(self, x: torch.Tensor, **attn_kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, *, merge_tokens: bool = True, **attn_kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # x: (*B, S, D)
         x = x + self.attention(x, **attn_kwargs)
-        source_matrix = self.token_merger(x)
-        x = merge.merge(x, source_matrix)
+        if merge_tokens:
+            source_matrix = self.token_merger(self.merge_proj(x))  # (*B, L, S)
+            x = merge.merge(x, source_matrix)  # (*B, L, D)
+        else:
+            *B, S, _ = x.shape
+            # Identity source matrix → unmerge becomes a no-op on the decoder side.
+            source_matrix = torch.eye(S, dtype=torch.bool, device=x.device).expand(*B, S, S)
         x = x + self.mlp(x)
         return x, source_matrix
 
 
-class Transformer(torch.nn.Module):
-    def __init__(self, layer: torch.nn.Module, num_layers: int, norm: torch.nn.Module | None = None) -> None:
+class TransformerDecoderLayer(torch.nn.Module):
+    def __init__(self, attention: torch.nn.Module, mlp: torch.nn.Module) -> None:
+        """A MergeDNA-style transformer decoder layer that unmerges tokens between the attention and MLP sublayers.
+
+        NOTE: the attention and MLP modules must perform their own layer normalization.
+        """
+        super().__init__()
+        self.attention = attention
+        self.mlp = mlp
+
+    def forward(self, x: torch.Tensor, source_matrix: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+        # Pre-unmerge attention sees `x` of length L; each L-token spans `source_matrix.sum(-1)`
+        # bases — that's the proportional-attention `counts` for ToMe's kernel.
+        counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L)
+        x = x + self.attention(x, counts=counts, **attn_kwargs)
+        x = merge.unmerge(x, source_matrix)
+        x = x + self.mlp(x)
+        return x
+
+
+class TransformerEncoder(torch.nn.Module):
+    def __init__(self, layer: TransformerEncoderLayer, num_layers: int, norm: torch.nn.Module | None = None) -> None:
         super().__init__()
         self.layers = torch.nn.modules.transformer._get_clones(layer, num_layers)
         self.norm = norm
 
-    def forward(self, x: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, merge_tokens: bool = True, **attn_kwargs: Any
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # Running per-token counts so each layer's attention sees the proportional weight of its
+        # inputs (used by ToMe `proportional_sdpa`; ignored by attention fns that don't accept it).
+        *B, S, _ = x.shape
+        counts = x.new_ones(*B, S)  # (*B, S); each input token represents one base initially.
+        source_matrices: list[torch.Tensor] = []
         for layer in self.layers:
-            x, source_matrix = layer(x, **attn_kwargs)
+            x, source_matrix = layer(x, counts=counts, merge_tokens=merge_tokens, **attn_kwargs)
+            source_matrices.append(source_matrix)
+            # After this layer's merge, each output token represents the sum of its sources' counts.
+            counts = (source_matrix.float() @ counts.unsqueeze(-1).float()).squeeze(-1).to(x.dtype)
+        if self.norm is not None:
+            x = self.norm(x)
+        return x, source_matrices
+
+
+class TransformerDecoder(torch.nn.Module):
+    def __init__(self, layer: TransformerDecoderLayer, num_layers: int, norm: torch.nn.Module | None = None) -> None:
+        super().__init__()
+        self.layers = torch.nn.modules.transformer._get_clones(layer, num_layers)
+        self.norm = norm
+
+    def forward(self, x: torch.Tensor, source_matrices: list[torch.Tensor], **attn_kwargs: Any) -> torch.Tensor:
+        # First decoder layer unmerges with the *last* encoder layer's source matrix, etc.
+        for layer, source_matrix in zip(self.layers, reversed(source_matrices), strict=True):
+            x = layer(x, source_matrix, **attn_kwargs)
         if self.norm is not None:
             x = self.norm(x)
         return x

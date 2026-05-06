@@ -4,29 +4,10 @@ import pytest
 import torch
 from mergedna.nn import merge as M
 
-_DEVICES: list[str] = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 _REDUCE_OPS: list[str] = ["mean", "sum", "amax", "amin"]
 
 
-# ---------- fixtures / helpers ----------
-
-
-@pytest.fixture(params=_DEVICES)
-def device(request) -> torch.device:
-    return torch.device(request.param)
-
-
-@pytest.fixture(autouse=True)
-def _seed() -> None:
-    torch.manual_seed(42)
-
-
-def _autocast_dtypes(device: torch.device) -> list[torch.dtype]:
-    """The mixed-precision dtypes worth exercising under autocast on the given device."""
-    dtypes = [torch.bfloat16]
-    if device.type == "cuda":
-        dtypes.append(torch.float16)
-    return dtypes
+# ---------- helpers ----------
 
 
 def _hand_source(groups: list[list[int]], N: int, *, batch: tuple[int, ...] = (), device=None) -> torch.Tensor:
@@ -94,10 +75,10 @@ class TestMerge:
                 assert x.grad is not None
                 assert torch.isfinite(x.grad).all()
 
-    def test_amp_autocast(self, device, subtests):
+    def test_amp_autocast(self, device, autocast_dtypes, subtests):
         x = torch.randn(2, 6, 3, device=device)
         sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
-        for dtype in _autocast_dtypes(device):
+        for dtype in autocast_dtypes:
             with subtests.test(dtype=str(dtype)):
                 with torch.autocast(device_type=device.type, dtype=dtype):
                     out = M.merge(x, sm)
@@ -137,10 +118,10 @@ class TestUnmerge:
         assert x.grad is not None
         assert torch.isfinite(x.grad).all()
 
-    def test_amp_autocast(self, device, subtests):
+    def test_amp_autocast(self, device, autocast_dtypes, subtests):
         x = torch.randn(2, 3, 3, device=device)
         sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
-        for dtype in _autocast_dtypes(device):
+        for dtype in autocast_dtypes:
             with subtests.test(dtype=str(dtype)):
                 with torch.autocast(device_type=device.type, dtype=dtype):
                     out = M.unmerge(x, sm)
@@ -194,11 +175,11 @@ class TestMergers:
         assert x.grad is not None
         assert torch.isfinite(x.grad).all()
 
-    def test_amp_autocast(self, device, merger, subtests):
+    def test_amp_autocast(self, device, merger, autocast_dtypes, subtests):
         _, instance, call_kw, expected_L_fn = merger
         S, D = 16, 8
         x = torch.randn(2, S, D, device=device)
-        for dtype in _autocast_dtypes(device):
+        for dtype in autocast_dtypes:
             with subtests.test(dtype=str(dtype)):
                 with torch.autocast(device_type=device.type, dtype=dtype):
                     sm = instance(x, **call_kw)
