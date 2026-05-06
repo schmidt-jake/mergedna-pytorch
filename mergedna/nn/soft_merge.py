@@ -5,21 +5,19 @@
 relaxed assignment, then the next step suppresses A-rows that are already softly assigned. The
 limit `tau → 0` recovers ToMe's hard top-r BSM.
 
-`SoftBipartiteSTE` plugs `soft_grouping` into the existing hard-merge pipeline via a
-straight-through estimator: the forward pass returns a *hard* boolean source matrix (so the rest
-of the model — `merge.merge`, decoder unmerge, etc. — sees ordinary length-reducing semantics),
-but the gradient w.r.t. the scoring features flows through the soft adjacency. Closes gap A2 in
-the modular sense — the tokenizer projection now receives gradient through *which* tokens it
-groups together, not just through how their features are averaged afterwards. The full DTEM
-end-to-end mode (length-preserving training with effective-size shrinkage) is deliberately *not*
-implemented here; that requires alternating-update training infrastructure tracked in section E.
+`SoftBipartiteSTE` and `LocalSoftSTE` plug `soft_grouping` into the existing hard-merge pipeline
+via a straight-through estimator: the forward pass returns a *hard* boolean source matrix (so the
+rest of the model — `merge.merge`, decoder unmerge, etc. — sees ordinary length-reducing
+semantics), but the gradient w.r.t. the scoring features flows through the soft adjacency. This
+finally honours the paper's "differentiable tokenizer" claim — the upstream `merge_proj` learns
+*which* tokens to group together, not just how their features are averaged afterwards.
 """
 
 from collections.abc import Callable
 
 import torch
 
-from mergedna.nn.merge import Bipartite
+from mergedna.nn.merge import Bipartite, LocalAllToAll
 
 
 def soft_grouping(
@@ -44,9 +42,15 @@ def soft_grouping(
     mass ≤ 1 — matches DTEM's reachability-free continuous relaxation.
 
     `tau = 0.1`, `prescale = 0.1` are DTEM's defaults (`papers/DTEM_notes.md:104-113`).
+
+    Internal math runs in fp32 regardless of caller dtype: BF16 has insufficient precision near
+    1.0 for `(1 − mass).log()` (the suppression step pushes mass close to 1, and BF16 rounds
+    `1 − 1e-3` to 1 → log produces -inf → NaN). Result is cast back to the input dtype.
     """
     if r <= 0:
         return torch.zeros_like(scores)
+    in_dtype = scores.dtype
+    scores = scores.float()
     s = prescale * scores  # (..., A, B)
     a_total = torch.zeros_like(scores)
     for _ in range(r):
@@ -57,15 +61,36 @@ def soft_grouping(
         s = s + (1.0 - a_row_sum).log()
     # Clip outbound mass per A-row to ≤ 1 with stop-grad on the divisor (DTEM eq.).
     row_total = a_total.sum(dim=-1, keepdim=True)
-    return a_total / row_total.detach().clamp_min(1.0)
+    return (a_total / row_total.detach().clamp_min(1.0)).to(in_dtype)
+
+
+def _build_ste_proxy(hard_sm: torch.Tensor, a_row_mass: torch.Tensor) -> torch.Tensor:
+    """STE-attach `a_row_mass` gradient to a hard bool source matrix.
+
+    Returns a float tensor that equals `hard_sm.float()` numerically in forward (so downstream
+    `merge.merge` / `merge.unmerge` see standard hard semantics), but whose gradient w.r.t. the
+    upstream features flows through `a_row_mass`. Mechanism: scale A-token columns (even
+    positions in S) of `hard_sm.float()` by `a_row_mass`; B-token columns are scaled by 1.
+
+    `a_row_mass` is the per-A-token cumulative outbound soft mass in [0, 1] — typically
+    `soft_grouping(scores, ...).sum(-1)`. Caller is responsible for matching its shape to the
+    expected `Sa = ceil(S/2)` number of A-tokens.
+    """
+    *B_, _L, S = hard_sm.shape
+    col_scale = a_row_mass.new_ones(*B_, S)
+    # Alternating partition: A-tokens occupy even positions globally (matches Bipartite /
+    # LocalSoftSTE's per-window alternating partition since W is always even).
+    col_scale[..., 0::2] = a_row_mass
+    soft_sm = hard_sm.to(a_row_mass.dtype) * col_scale.unsqueeze(-2).expand_as(hard_sm)
+    return soft_sm + (hard_sm.to(a_row_mass.dtype) - soft_sm).detach()
 
 
 class SoftBipartiteSTE:
     """`Bipartite` with straight-through estimation through DTEM soft grouping.
 
-    Forward semantics are identical to `Bipartite` — returns a boolean `(*B, L, S)` source matrix
-    with sequence length reduced by `r` (or by Sa if `r is None`). The difference is at backward:
-    the gradient w.r.t. the input scoring features flows through `soft_grouping`'s differentiable
+    Forward semantics are identical to `Bipartite` — returns a `(*B, L, S)` source matrix with
+    sequence length reduced by `r` (or by Sa if `r is None`). The difference is at backward: the
+    gradient w.r.t. the input scoring features flows through `soft_grouping`'s differentiable
     relaxation, so the tokenizer projection upstream learns *which* tokens to group together.
 
     Composition over inheritance — see `.claude/CLAUDE.md`. Holds a `Bipartite` instance
@@ -91,7 +116,6 @@ class SoftBipartiteSTE:
         *,
         r: int | None = None,
     ) -> torch.Tensor:
-        # Hard source matrix carries the forward (length-reducing) semantics.
         hard_sm = self._hard(x, r=r)  # (..., L, S) bool
 
         # Soft adjacency over the alternating partition's A→B pair scores.
@@ -100,41 +124,65 @@ class SoftBipartiteSTE:
         scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (..., Sa, Sb)
         effective_r = r if r is not None else self.r
         if effective_r is None:
-            effective_r = a.size(-2)  # DTEM r=Sa: every A-row gets one B-pick
+            effective_r = a.size(-2)  # DTEM r = Sa: every A-row gets one B-pick
         soft_e = soft_grouping(scores, r=effective_r, tau=self.tau, prescale=self.prescale)
-        # (..., Sa, Sb) in [0, 1]
+        a_row_mass = soft_e.sum(dim=-1)  # (..., Sa)
+        return _build_ste_proxy(hard_sm, a_row_mass)
 
-        # Build a soft (..., S, S) "source-matrix proxy" so we can attach soft_e's gradient to the
-        # hard source matrix via STE. Each odd column (B-token) is identity at its own row in the
-        # B half; each even column (A-token) has soft_e[a, :] over the B-rows. A-row magnitudes
-        # are differentiable in `scores`, hence in the upstream merge_proj via `metric(a, b)`.
-        *B_, Sa, Sb = soft_e.shape
-        S = Sa + Sb
-        L = hard_sm.size(-2)
-        # We only need a tensor whose gradient w.r.t. inputs matches what we want; its values
-        # don't have to mean anything physical for the forward (STE replaces them).
-        # Build a (*B, L, S) soft source matrix matching hard_sm's shape.
-        # Strategy: hard_sm is (L, S) bool; we want a soft shadow whose (a→b) entries are soft_e
-        # for the actual hard pairings. We project soft_e's row-sums onto the hard source matrix.
-        # Simpler proxy that still routes gradient to all merge_proj features in the picked pairs:
-        # use the hard pattern but multiply A-token columns by the corresponding soft_e row-sum.
-        a_row_mass = soft_e.sum(dim=-1)  # (..., Sa); ∈ [0, 1]
-        # Build a (*B, S) per-column scaling: A-cols (even) → a_row_mass, B-cols (odd) → 1.
-        col_scale = a_row_mass.new_ones(*B_, S)
-        col_scale[..., 0::2] = a_row_mass
-        # Soft source matrix shadow: hard_sm cast to float, scaled column-wise by col_scale.
-        soft_sm = hard_sm.to(soft_e.dtype) * col_scale.unsqueeze(-2).expand(*B_, L, S)
-        # STE: forward sees the hard bool source matrix; backward through soft_sm.
-        # `merge.merge` accepts both bool and (via weighted_mean) float source matrices, but for
-        # all downstream consumers we need to keep the bool forward semantics. The STE pattern
-        # below makes the *float* tensor act as bool in forward while passing gradients.
-        ste = soft_sm + (hard_sm.to(soft_e.dtype) - soft_sm).detach()
-        # Carry the original boolean tensor as the canonical hard source matrix: callers that
-        # need bool indexing (argmax, scatter) should still use `hard_sm`. Attach `ste` as an
-        # attribute so callers that *want* the soft-grad path can opt in.
-        # In practice the recommended integration is for `TransformerEncoderLayer` to use `ste`
-        # as the source matrix in `merge.merge(...)`: the merge becomes a soft scatter that's
-        # numerically equal to the hard scatter at forward (because ste == hard_sm.float() under
-        # the STE detach), but propagates the soft gradient.
-        # We return the STE float tensor; callers that want bool can call `.bool()`.
-        return ste
+
+class LocalSoftSTE:
+    """`LocalAllToAll` with straight-through estimation through DTEM soft grouping.
+
+    Forward identical to `LocalAllToAll` (windowed top-r merge). Backward routes gradient through
+    `merge_proj` via per-window alternating-partition soft grouping — the same DTEM relaxation
+    as `SoftBipartiteSTE`, applied independently within each window.
+
+    Closes the paper's "differentiable tokenizer" claim for the local encoder
+    (`papers/MergeDNA_notes.md:122` + `papers/DTEM_notes.md:56-73`). Trailing partial-window
+    tokens (when `S % W != 0`) are treated as fixed: they receive no soft gradient, matching the
+    forward path's "stay as singletons" rule.
+    """
+
+    def __init__(
+        self,
+        window_size: int,
+        r_dist: torch.distributions.Distribution | None = None,
+        tau: float = 0.1,
+        prescale: float = 0.1,
+        metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
+    ) -> None:
+        self.window_size = window_size
+        self.tau = tau
+        self.prescale = prescale
+        self.metric = metric
+        self._hard = LocalAllToAll(window_size=window_size, r_dist=r_dist, metric=metric)
+
+    def __call__(
+        self,
+        x: torch.Tensor,  # (..., S, D)
+        *,
+        r: int | None = None,
+    ) -> torch.Tensor:
+        hard_sm = self._hard(x, r=r)  # (..., L, S) bool
+
+        # Soft adjacency: per-window alternating partition. A = within-window even positions,
+        # B = within-window odd positions. Globally (since W is even), this is the same as
+        # "even positions are A, odd are B".
+        *B_, S, D = x.shape
+        W = self.window_size
+        num_windows = S // W
+        x_trim = x[..., : num_windows * W, :].reshape(*B_, num_windows, W, D)
+        a = x_trim[..., 0::2, :]  # (..., num_windows, W//2, D)
+        b = x_trim[..., 1::2, :]
+        scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (..., num_windows, Wa, Wb)
+        # Per-window DTEM soft grouping with `r = W // 2` so every A-token softly picks one B.
+        soft_e = soft_grouping(scores, r=W // 2, tau=self.tau, prescale=self.prescale)
+        # a_row_mass: (..., num_windows, Wa) → flatten to (..., num_windows * Wa) = (..., Sa_covered).
+        a_row_mass = soft_e.sum(dim=-1).flatten(-2)
+        # Pad with 1s for any A-token in a trailing partial window (no within-window pair → no soft
+        # gradient, but we still need shape Sa_total = ceil(S/2) to match `_build_ste_proxy`).
+        sa_total = (S + 1) // 2
+        if a_row_mass.size(-1) < sa_total:
+            pad = a_row_mass.new_ones(*B_, sa_total - a_row_mass.size(-1))
+            a_row_mass = torch.cat([a_row_mass, pad], dim=-1)
+        return _build_ste_proxy(hard_sm, a_row_mass)

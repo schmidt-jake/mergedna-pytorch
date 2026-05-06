@@ -108,3 +108,47 @@ class TestSoftBipartiteSTE:
         # Hard bipartite output length: r=None → Sb=4; r=k → Sa+Sb-k = 8-k.
         expected_L = 4 if r is None else 8 - r
         assert sm.shape == (2, expected_L, 8)
+
+
+# ---------- LocalSoftSTE: windowed analogue ----------
+
+
+from mergedna.nn.merge import LocalAllToAll  # noqa: E402  (test-local import for parity check)
+from mergedna.nn.soft_merge import LocalSoftSTE  # noqa: E402
+
+
+class TestLocalSoftSTE:
+    def test_forward_matches_local_all_to_all(self, device):
+        # Same RNG seed → same windowed top-r merger → STE float numerically equal to bool source.
+        torch.manual_seed(0)
+        x = torch.randn(2, 16, 4, device=device)
+        soft = LocalSoftSTE(window_size=4)
+        torch.manual_seed(0)
+        hard_sm_soft = soft(x, r=4).bool()
+        torch.manual_seed(0)
+        hard_sm = LocalAllToAll(window_size=4)(x, r=4)
+        torch.testing.assert_close(hard_sm_soft, hard_sm)
+
+    def test_gradient_flows_through_x(self, device):
+        # Driving check: x.grad must be non-zero so any upstream merge_proj sees signal.
+        x = torch.randn(2, 16, 4, device=device, requires_grad=True)
+        sm = LocalSoftSTE(window_size=4)(x, r=4)
+        sm.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
+        assert x.grad.abs().sum() > 0
+
+    @pytest.mark.parametrize("r", [1, 4, 7])
+    def test_output_length_matches_hard(self, device, r):
+        x = torch.randn(2, 16, 4, device=device)
+        sm = LocalSoftSTE(window_size=4)(x, r=r)
+        assert sm.shape == (2, 16 - r, 16)
+
+    def test_partial_window_handled(self, device):
+        # S = 18, W = 4 → 4 full windows + 2 trailing tokens; trailing get no soft gradient but
+        # forward must still produce a valid source matrix and shape.
+        x = torch.randn(1, 18, 4, device=device, requires_grad=True)
+        sm = LocalSoftSTE(window_size=4)(x, r=4)
+        assert sm.shape == (1, 14, 18)
+        sm.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()

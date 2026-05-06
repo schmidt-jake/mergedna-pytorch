@@ -4,7 +4,7 @@ import pytest
 import torch
 from mergedna.model import MergeDNA
 from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, proportional_sdpa
-from mergedna.nn.merge import Bipartite, LocalAllToAll
+from mergedna.nn.soft_merge import LocalSoftSTE, SoftBipartiteSTE
 from mergedna.nn.transformer import (
     TransformerDecoder,
     TransformerDecoderLayer,
@@ -63,9 +63,11 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     ),
                     window_size=_LOCAL_WINDOW_SIZE,
                 ),
-                # Per-layer `r` is supplied by `MergeDNA._encode`'s global Gaussian-L sampler
-                # (gap D1/D2), so the merger doesn't need its own `r_dist` constructor argument.
-                token_merger=LocalAllToAll(window_size=16),
+                # `LocalSoftSTE` (gap A2): hard-merge forward identical to `LocalAllToAll`, but
+                # backward routes gradient through DTEM soft grouping so `merge_proj` learns
+                # *which* tokens to group together (paper's "differentiable tokenizer" claim).
+                # Per-layer `r` is supplied by `MergeDNA.mtr_pass`'s global Gaussian-L sampler.
+                token_merger=LocalSoftSTE(window_size=_LOCAL_WINDOW_SIZE),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
                     torch.nn.Linear(d_model, d_model * 4),
@@ -84,7 +86,9 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     out_proj=torch.nn.Linear(d_model, d_model),
                     attention=proportional_sdpa,
                 ),
-                token_merger=Bipartite(),
+                # `SoftBipartiteSTE` mirrors `LocalSoftSTE` for the latent encoder's pass-2 global
+                # ToMe step — gives the latent merge_proj a gradient through DTEM soft grouping.
+                token_merger=SoftBipartiteSTE(),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
                     torch.nn.Linear(d_model, d_model * 4),
@@ -205,10 +209,9 @@ def test_forward_shape(device: torch.device) -> None:
 def test_compute_loss_finite(device: torch.device) -> None:
     """All three pre-training-loss passes return a finite scalar and back-propagate.
 
-    Excludes `merge_proj` weights from the all-must-have-grad assertion — the default token
-    mergers (`Bipartite`, `LocalAllToAll`) build their source matrix via a non-differentiable
-    `argmax`/`topk`, so gradient doesn't flow through the grouping projection. DTEM's
-    `SoftBipartiteSTE` (gap A2) would close that path; it isn't wired into the default factory.
+    Every learnable parameter must receive finite gradient — including `merge_proj.*`, since the
+    local encoder now uses `LocalSoftSTE` (gap A2) which routes gradient through DTEM soft
+    grouping. This pins the paper's "differentiable tokenizer" claim as a regression check.
     """
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)
@@ -218,10 +221,9 @@ def test_compute_loss_finite(device: torch.device) -> None:
     assert torch.isfinite(loss).item()
     loss.backward()
     for name, p in model.named_parameters():
-        if "merge_proj." in name:
-            continue
         assert p.grad is not None, f"no grad for {name}"
         assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+        assert p.grad.abs().sum() > 0, f"zero grad for {name}"
 
 
 def test_mask_embedding_receives_grad(device: torch.device) -> None:
