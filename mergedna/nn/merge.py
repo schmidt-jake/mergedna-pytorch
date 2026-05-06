@@ -16,10 +16,32 @@ from collections.abc import Callable
 import torch
 
 
-def merge(x: torch.Tensor, source_matrix: torch.Tensor, reduce: str = "mean") -> torch.Tensor:
-    """Merge tokens in `x` according to `source_matrix` with the specified reduction."""
+def merge(
+    x: torch.Tensor,
+    source_matrix: torch.Tensor,
+    sizes: torch.Tensor | None = None,
+    reduce: str = "mean",
+) -> torch.Tensor:
+    """Merge tokens in `x` according to `source_matrix` with the specified reduction.
+
+    `reduce` may be one of `"mean"`, `"sum"`, `"amax"`, `"amin"` (which dispatch to
+    `torch.Tensor.scatter_reduce`) or `"weighted_mean"` / `"weighted_sum"` (size-weighted variants
+    that use `sizes` per `papers/ToMe_notes.md:73`). For weighted reductions, `sizes` is a (*B, N)
+    tensor of per-input-token weights; if `None`, all weights are 1 (so `weighted_mean` reduces to
+    plain `mean`).
+    """
     *B, N, D = x.shape
     L = source_matrix.size(-2)
+    if reduce in ("weighted_mean", "weighted_sum"):
+        S = source_matrix.to(x.dtype)  # (*B, L, N)
+        if sizes is None:
+            sizes = x.new_ones((*B, N))  # (*B, N)
+        weighted = sizes.unsqueeze(-1) * x  # (*B, N, D)
+        num = S @ weighted  # (*B, L, D)
+        if reduce == "weighted_sum":
+            return num
+        den = (S @ sizes.unsqueeze(-1)).clamp_min(1e-9)  # (*B, L, 1)
+        return num / den
     # `source_matrix` is bool (*B, L, N); each column has one True at row l, which is the destination.
     index = source_matrix.int().argmax(dim=-2)  # (*B, N)
     out = x.new_zeros((*B, L, D))

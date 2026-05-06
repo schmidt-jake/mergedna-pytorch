@@ -92,6 +92,86 @@ class TestMerge:
         torch.testing.assert_close(compiled(x, sm), M.merge(x, sm))
 
 
+# ---------- merge() — weighted reductions ----------
+
+
+class TestWeightedMerge:
+    """Size-weighted reductions used to combine merged tokens (`papers/ToMe_notes.md:73`)."""
+
+    def test_weighted_mean_with_unit_sizes_equals_mean(self, device):
+        # Sizes of all-ones must reduce to the plain unweighted mean.
+        x = torch.randn(2, 6, 3, device=device)
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
+        unit_sizes = x.new_ones(2, 6)
+        torch.testing.assert_close(
+            M.merge(x, sm, sizes=unit_sizes, reduce="weighted_mean"),
+            M.merge(x, sm, reduce="mean"),
+        )
+
+    def test_weighted_mean_default_sizes_equals_mean(self, device):
+        # `sizes=None` must default to ones.
+        x = torch.randn(2, 6, 3, device=device)
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
+        torch.testing.assert_close(
+            M.merge(x, sm, reduce="weighted_mean"),
+            M.merge(x, sm, reduce="mean"),
+        )
+
+    def test_weighted_mean_hand_computed(self, device):
+        # x and per-token sizes hand-picked so the expected weighted mean is computable.
+        x = torch.tensor(
+            [[[1.0, 0.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]],
+            device=device,
+        )  # (1, 6, 2)
+        sizes = torch.tensor([[1.0, 3.0, 0.0, 2.0, 2.0, 5.0]], device=device)  # (1, 6)
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(1,), device=device)
+        out = M.merge(x, sm, sizes=sizes, reduce="weighted_mean")
+        # Group 0: weighted mean of x[:3] with sizes [1, 3, 0] = (1*1 + 3*3 + 0*5) / 4 = 10/4 = 2.5
+        #          (1*0 + 3*4 + 0*6) / 4 = 3.0
+        # Group 1: (2*7 + 2*9) / 4 = 32/4 = 8.0; (2*8 + 2*10) / 4 = 36/4 = 9.0
+        # Group 2: 5*[11, 12] / 5 = [11, 12]
+        expected = torch.tensor([[[2.5, 3.0], [8.0, 9.0], [11.0, 12.0]]], device=device)
+        torch.testing.assert_close(out, expected)
+
+    def test_weighted_sum_hand_computed(self, device):
+        x = torch.tensor([[[1.0], [2.0], [3.0], [4.0], [5.0], [6.0]]], device=device)  # (1, 6, 1)
+        sizes = torch.tensor([[1.0, 2.0, 3.0, 1.0, 1.0, 4.0]], device=device)  # (1, 6)
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(1,), device=device)
+        out = M.merge(x, sm, sizes=sizes, reduce="weighted_sum")
+        # Group 0: 1*1 + 2*2 + 3*3 = 14; Group 1: 1*4 + 1*5 = 9; Group 2: 4*6 = 24.
+        expected = torch.tensor([[[14.0], [9.0], [24.0]]], device=device)
+        torch.testing.assert_close(out, expected)
+
+    def test_autograd_through_x_and_sizes(self, device):
+        x = torch.randn(2, 6, 3, device=device, requires_grad=True)
+        sizes = (torch.rand(2, 6, device=device) + 0.1).requires_grad_(True)
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
+        M.merge(x, sm, sizes=sizes, reduce="weighted_mean").sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert sizes.grad is not None and torch.isfinite(sizes.grad).all()
+
+    def test_amp_autocast(self, device, autocast_dtypes, subtests):
+        x = torch.randn(2, 6, 3, device=device)
+        sizes = torch.rand(2, 6, device=device) + 0.1
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
+        for dtype in autocast_dtypes:
+            with subtests.test(dtype=str(dtype)):
+                with torch.autocast(device_type=device.type, dtype=dtype):
+                    out = M.merge(x, sm, sizes=sizes, reduce="weighted_mean")
+                assert out.shape == (2, 3, 3)
+                assert torch.isfinite(out).all()
+
+    def test_compile_no_graph_break(self, device):
+        x = torch.randn(2, 6, 3, device=device)
+        sizes = torch.rand(2, 6, device=device) + 0.1
+        sm = _hand_source([[0, 1, 2], [3, 4], [5]], N=6, batch=(2,), device=device)
+        compiled = torch.compile(M.merge, fullgraph=True, dynamic=False, backend="eager")
+        torch.testing.assert_close(
+            compiled(x, sm, sizes=sizes, reduce="weighted_mean"),
+            M.merge(x, sm, sizes=sizes, reduce="weighted_mean"),
+        )
+
+
 # ---------- unmerge() ----------
 
 

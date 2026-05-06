@@ -28,10 +28,15 @@ class TransformerEncoderLayer(torch.nn.Module):
         self, x: torch.Tensor, *, merge_tokens: bool = True, **attn_kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # x: (*B, S, D)
+        # Peek at `counts` (threaded by TransformerEncoder for proportional attention) and reuse it
+        # as the per-input-token weights for the size-weighted merge — matches ToMe's combine rule
+        # (`papers/ToMe_notes.md:73`). When `counts` isn't provided, weighted_mean with sizes=None
+        # defaults to ones, equivalent to plain mean.
+        sizes = attn_kwargs.get("counts")  # (*B, S) or None
         x = x + self.attention(x, **attn_kwargs)
         if merge_tokens:
             source_matrix = self.token_merger(self.merge_proj(x))  # (*B, L, S)
-            x = merge.merge(x, source_matrix)  # (*B, L, D)
+            x = merge.merge(x, source_matrix, sizes=sizes, reduce="weighted_mean")  # (*B, L, D)
         else:
             *B, S, _ = x.shape
             # Identity source matrix → unmerge becomes a no-op on the decoder side.
