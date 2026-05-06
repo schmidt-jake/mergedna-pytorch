@@ -18,7 +18,7 @@ import torch
 
 def merge(
     x: torch.Tensor,
-    source_matrix: torch.Tensor,
+    source_matrix: torch.Tensor | None,
     sizes: torch.Tensor | None = None,
     reduce: str = "mean",
 ) -> torch.Tensor:
@@ -29,7 +29,13 @@ def merge(
     that use `sizes` per `papers/ToMe_notes.md:73`). For weighted reductions, `sizes` is a (*B, N)
     tensor of per-input-token weights; if `None`, all weights are 1 (so `weighted_mean` reduces to
     plain `mean`).
+
+    A `None` `source_matrix` is treated as the identity assignment (no merging) and `x` is
+    returned unchanged — this avoids materialising a `(*B, N, N)` identity tensor when callers
+    short-circuit merging.
     """
+    if source_matrix is None:
+        return x
     *B, N, D = x.shape
     L = source_matrix.size(-2)
     if reduce in ("weighted_mean", "weighted_sum"):
@@ -50,8 +56,13 @@ def merge(
     )
 
 
-def unmerge(x: torch.Tensor, source_matrix: torch.Tensor) -> torch.Tensor:
-    """Unmerge tokens in `x` according to `source_matrix`. Each unmerged token is a copy of its source merged token."""
+def unmerge(x: torch.Tensor, source_matrix: torch.Tensor | None) -> torch.Tensor:
+    """Unmerge tokens in `x` according to `source_matrix`. Each unmerged token is a copy of its source merged token.
+
+    A `None` `source_matrix` is treated as the identity assignment and `x` is returned unchanged.
+    """
+    if source_matrix is None:
+        return x
     D = x.size(-1)
     index = source_matrix.int().argmax(dim=-2)  # (*B, N)
     return x.gather(dim=-2, index=index.unsqueeze(-1).expand(*index.shape, D))

@@ -215,6 +215,28 @@ class TestUnmerge:
         torch.testing.assert_close(compiled(x, sm), M.unmerge(x, sm))
 
 
+# ---------- merge() / unmerge() — None source-matrix short-circuit (gap C2) ----------
+
+
+class TestNoneSourceMatrix:
+    """`source_matrix=None` is the documented no-op path so callers don't allocate eye(N)."""
+
+    def test_merge_none_returns_input(self, device):
+        x = torch.randn(2, 6, 3, device=device)
+        out = M.merge(x, None)
+        assert out is x  # identity short-circuit; no copy needed
+
+    def test_merge_none_with_weighted_reduce_returns_input(self, device):
+        x = torch.randn(2, 6, 3, device=device)
+        sizes = torch.rand(2, 6, device=device) + 0.1
+        torch.testing.assert_close(M.merge(x, None, sizes=sizes, reduce="weighted_mean"), x)
+
+    def test_unmerge_none_returns_input(self, device):
+        x = torch.randn(2, 6, 3, device=device)
+        out = M.unmerge(x, None)
+        assert out is x
+
+
 # ---------- merger classes (Bipartite / AllToAll / LocalAllToAll) ----------
 
 

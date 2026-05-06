@@ -160,6 +160,45 @@ class TestTransformerLayer:
         torch.testing.assert_close(sm_c, sm_e)
 
 
+# ---------- merge_tokens=False no-op path (gap C2) ----------
+
+
+class TestNoMergePath:
+    """When merge_tokens=False the layer must NOT materialise a (*B, S, S) identity matrix."""
+
+    def test_encoder_layer_returns_none_source_matrix(self, device):
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        layer = _make_layer(D, device=device)
+        out, sm = layer(x, merge_tokens=False)
+        assert sm is None
+        assert out.shape == (2, N, D)  # length preserved
+
+    def test_decoder_layer_handles_none(self, device):
+        from mergedna.nn.transformer import TransformerDecoderLayer
+
+        D = 4
+        x = torch.randn(2, 8, D, device=device)
+        attn = _LinearAttn(torch.nn.Linear(D, D).to(device))
+        mlp = torch.nn.Linear(D, D).to(device)
+        layer = TransformerDecoderLayer(attention=attn, mlp=mlp).to(device)
+        out = layer(x, source_matrix=None)
+        # No unmerge → length preserved at S = 8.
+        assert out.shape == x.shape
+
+    def test_encoder_no_merge_does_not_allocate_eye(self, device):
+        # If we ever regress and materialise eye(N), the source_matrices list will hold tensors of
+        # shape (B, N, N) instead of None. This test pins that contract.
+        from mergedna.nn.transformer import TransformerEncoder
+
+        N, D = 32, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=3).to(device)
+        out, sms = block(x, merge_tokens=False)
+        assert out.shape == x.shape
+        assert sms == [None, None, None]
+
+
 # ---------- TransformerEncoder ----------
 
 
