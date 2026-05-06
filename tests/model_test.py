@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import torch
 from mergedna.model import MergeDNA
-from mergedna.nn.attention import MultiHeadSelfAttention, proportional_sdpa
+from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, proportional_sdpa
 from mergedna.nn.merge import Bipartite, LocalAllToAll
 from mergedna.nn.transformer import (
     TransformerDecoder,
@@ -36,15 +36,23 @@ def dna_tokens() -> torch.Tensor:
     return _load_dna_tokens(_GENOME_FASTA)
 
 
+_LOCAL_WINDOW_SIZE = 16
+
+
 def _build_model(d_model: int, num_heads: int) -> MergeDNA:
     return MergeDNA(
         embedder=torch.nn.Embedding(4, d_model),
         local_encoder=TransformerEncoder(
             TransformerEncoderLayer(
-                attention=MultiHeadSelfAttention(
-                    qkv_proj=torch.nn.Linear(d_model, d_model * 3),
-                    num_heads=num_heads,
-                    out_proj=torch.nn.Linear(d_model, d_model),
+                # Local-window self-attention (paper's Local Encoder primitive,
+                # papers/MergeDNA_notes.md:60). Wraps plain SDPA-based MHSA.
+                attention=BlockLocalSelfAttention(
+                    MultiHeadSelfAttention(
+                        qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                        num_heads=num_heads,
+                        out_proj=torch.nn.Linear(d_model, d_model),
+                    ),
+                    window_size=_LOCAL_WINDOW_SIZE,
                 ),
                 token_merger=LocalAllToAll(
                     # Beta(5, 5) is centred at 0.5 with std ≈ 0.15; matches the paper's
@@ -101,10 +109,14 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
         ),
         local_decoder=TransformerDecoder(
             TransformerDecoderLayer(
-                attention=MultiHeadSelfAttention(
-                    qkv_proj=torch.nn.Linear(d_model, d_model * 3),
-                    num_heads=num_heads,
-                    out_proj=torch.nn.Linear(d_model, d_model),
+                # Local Decoder mirrors Local Encoder's window structure (papers/MergeDNA_notes.md:88).
+                attention=BlockLocalSelfAttention(
+                    MultiHeadSelfAttention(
+                        qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                        num_heads=num_heads,
+                        out_proj=torch.nn.Linear(d_model, d_model),
+                    ),
+                    window_size=_LOCAL_WINDOW_SIZE,
                 ),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),

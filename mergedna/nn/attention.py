@@ -1,3 +1,4 @@
+import functools
 import inspect
 import math
 from collections.abc import Callable
@@ -13,6 +14,49 @@ _BUILTIN_ATTN_PARAMS: dict = {
         {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
     ),
 }
+
+
+@functools.lru_cache(maxsize=128)
+def block_local_attn_mask(
+    seq_len: int,
+    window_size: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype = torch.bool,
+) -> torch.Tensor:
+    """Block-local attention mask: True where positions `i` and `j` share a window.
+
+    Returns a `(seq_len, seq_len)` bool tensor. Position `i` may attend to position `j` iff
+    `i // window_size == j // window_size`. Trailing tokens in a partial last window can only
+    attend to each other. The mask is `lru_cache`-keyed on `(seq_len, window_size, device,
+    dtype)`, so threading it through every layer of a stacked module is free after the first
+    call. Used by the local encoder/decoder per `papers/MergeDNA_notes.md:60, 95, 119`.
+    """
+    idx = torch.arange(seq_len, device=device)
+    return ((idx.unsqueeze(-1) // window_size) == (idx.unsqueeze(0) // window_size)).to(dtype)
+
+
+class BlockLocalSelfAttention(torch.nn.Module):
+    """Wraps a self-attention module so each call builds a window-local `attn_mask`.
+
+    Composition over inheritance — see `.claude/CLAUDE.md`. The wrapped attention must accept
+    `attn_mask` (the standard SDPA path); other kwargs (e.g. `counts` for `proportional_sdpa`)
+    pass through untouched. Sequence length can vary across calls (variable-rate compression),
+    and the cached mask helper covers that.
+    """
+
+    def __init__(self, attention: torch.nn.Module, window_size: int) -> None:
+        super().__init__()
+        self.attention = attention
+        self.window_size = window_size
+
+    def forward(self, x: torch.Tensor, **attn_kwargs) -> torch.Tensor:
+        seq_len = x.size(-2)
+        attn_kwargs.setdefault(
+            "attn_mask",
+            block_local_attn_mask(seq_len, self.window_size, device=x.device, dtype=torch.bool),
+        )
+        return self.attention(x, **attn_kwargs)
 
 
 def proportional_sdpa(
