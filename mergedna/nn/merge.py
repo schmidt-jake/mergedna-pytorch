@@ -27,7 +27,8 @@ def merge(
 
     `reduce` may be one of `"mean"`, `"sum"`, `"amax"`, `"amin"` (which dispatch to
     `torch.Tensor.scatter_reduce`) or `"weighted_mean"` / `"weighted_sum"` (size-weighted variants
-    that use `sizes` per `papers/ToMe_notes.md:73`). For weighted reductions, `sizes` is a (*B, N)
+    that use `sizes` per ToMe (https://arxiv.org/pdf/2210.09461 §2 "Token sizes"). For weighted
+    reductions, `sizes` is a (*B, N)
     tensor of per-input-token weights; if `None`, all weights are 1 (so `weighted_mean` reduces to
     plain `mean`).
 
@@ -111,7 +112,10 @@ class Bipartite:
         r: int | None = None,
         metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
     ) -> None:
-        """Bipartite Soft Matching merger from ToMe (`papers/ToMe_notes.md:51-60`).
+        """Bipartite Soft Matching merger from ToMe.
+
+        See https://arxiv.org/pdf/2210.09461 §3 and the reference implementation at
+        https://github.com/facebookresearch/ToMe/tree/main/tome.
 
         `r` is the number of A→B merges per call. When `None` (default), every A-token merges
         into its best B-match — output length is `Sb` (≈ S/2). When set, only the top-`r`
@@ -131,8 +135,9 @@ class Bipartite:
         """Adapted from https://github.com/facebookresearch/ToMe/blob/main/tome/merge.py.
 
         Uses ToMe's empirically-best **alternating** partition (A = even indices, B = odd indices)
-        rather than the front/back chunk split — see `papers/ToMe_notes.md:54`. Adjacent positions
-        end up in different partitions, which keeps highly-correlated neighbours mergeable.
+        rather than the front/back chunk split (ToMe https://arxiv.org/pdf/2210.09461 §3).
+        Adjacent positions end up in different partitions, which keeps highly-correlated neighbors
+        mergeable.
         """
         *B, S, _ = x.shape
         a = x[..., 0::2, :]  # original positions 0, 2, 4, ...
@@ -142,7 +147,7 @@ class Bipartite:
         score_per_a, a_to_b = scores.max(dim=-1)  # (..., Sa) each
         effective_r = r if r is not None else self.r
         if effective_r is None or effective_r >= Sa:
-            # Default ToMe-on-ViT behaviour: every A-token merges into its best B-match.
+            # Default ToMe-on-ViT behavior: every A-token merges into its best B-match.
             L = Sb
             a_slots = a_to_b
         else:

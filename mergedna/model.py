@@ -53,7 +53,7 @@ class MergeDNA(torch.nn.Module):
         if mask is not None:
             # Replace masked positions with the learnable [MASK] embedding so the encoder gets a
             # consistent, learnable signal at masked positions instead of a zero vector. PE is
-            # added afterwards so positional information is preserved (gap C1).
+            # added afterwards so positional information is preserved.
             z = torch.where(mask.unsqueeze(-1), self.mask_embedding.to(z.dtype), z)
         z = z + self.pos_emb(z)
         return z
@@ -65,11 +65,12 @@ class MergeDNA(torch.nn.Module):
 
         Returns `(z, local_sms, latent_sms, counts)` where `counts` is the cumulative per-token
         size at the latent encoder's output — needed to chain into the decoder so proportional
-        attention stays calibrated past module boundaries (gap B1).
+        attention stays calibrated past module boundaries.
         """
-        # Sample a target post-local-encoder length L per the paper's Gaussian-on-N/2 rule
-        # (gap D1) and split into a uniform per-layer schedule (gap D2). Only applied when
-        # local merging is on; the latent encoder still uses its merger's default policy.
+        # Sample a target post-local-encoder length L per the MergeDNA paper's Gaussian-on-N/2
+        # rule (https://arxiv.org/pdf/2511.14806 §3.2) and split into a uniform per-layer
+        # schedule. Only applied when local merging is on; the latent encoder still uses its
+        # merger's default policy.
         n = z.size(-2)
         r_schedule: list[int] | None = None
         if local_merge:
@@ -90,7 +91,8 @@ class MergeDNA(torch.nn.Module):
         # z: (B, K, D) -> (B, L, D) -> (B, N, D) -> (B, N, V) via the configured head.
         # Compose per-layer source matrices into a single cumulative S for each module so the
         # decoders can run at fixed length and unmerge once at their boundary, mirroring the
-        # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (papers/MergeDNA_notes.md:75). All-None lists mean
+        # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (MergeDNA https://arxiv.org/pdf/2511.14806 §3).
+        # All-None lists mean
         # the corresponding encoder didn't merge; the decoder runs as a plain transformer.
         S_latent = merge_ops.compose(latent_sms) if latent_sms[0] is not None else None
         S_local = merge_ops.compose(local_sms) if local_sms[0] is not None else None
@@ -186,7 +188,8 @@ class MergeDNA(torch.nn.Module):
         mask_n = self._sample_amtm_mask(local_sms, latent_sms, k=k)  # (B, N) bool
         # Paper requires the *non-merging E_ψ* network on the masked input — i.e. only the
         # AMTM-specific global ToMe in E_ψ is disabled; local merging stays on so the masked
-        # forward goes through the same content pipeline as passes 1-2 (`papers/MergeDNA_notes.md:192`).
+        # forward goes through the same content pipeline as passes 1-2 (MergeDNA
+        # https://arxiv.org/pdf/2511.14806 §3.3 "Adaptive Masked Token Modeling").
         # `_encode` samples a fresh target_L for pass 3 (design doc §5, "sampling a fresh target_L").
         logits = self.forward(x, local_merge=True, latent_merge=False, mask=mask_n)
         return F.cross_entropy(logits[mask_n], targets[mask_n])
@@ -204,7 +207,7 @@ class MergeDNA(torch.nn.Module):
         three passes. Pass 2 reuses pass-1's post-local-encoder outputs (`z_after_local`,
         `local_sms`, `counts_at_L`) detached, instead of re-embedding and re-running E_φ — both
         cheaper and ensures pass 1 and pass 2 see the *same* segmentation
-        (papers/MergeDNA_notes.md §pass-2 trains θ\{φ}).
+        (MergeDNA https://arxiv.org/pdf/2511.14806 §3.3 — pass 2 trains θ\{φ}).
 
         `mask_ratio` (default 0.15) controls the AMTM masking budget; we mask
         `K = max(1, round(mask_ratio * N))` base positions per sequence weighted by 1/g_i.
@@ -238,7 +241,7 @@ class MergeDNA(torch.nn.Module):
         """Build the AMTM base-level mask M_N from pass-2 source matrices using the 1/group-size rule.
 
         Pass-2 always merges, so both lists must be all-non-None; `merge.compose` raises
-        otherwise. `k` controls how many L-tokens are masked per sequence (gap C3); when `None`,
+        otherwise. `k` controls how many L-tokens are masked per sequence; when `None`,
         defaults to `S_latent.size(-2)` (the original paper-spec coupling to latent depth).
         """
         S_local = merge_ops.compose(local_sms)  # (B, L, N) bool

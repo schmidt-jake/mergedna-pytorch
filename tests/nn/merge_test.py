@@ -96,7 +96,7 @@ class TestMerge:
 
 
 class TestWeightedMerge:
-    """Size-weighted reductions used to combine merged tokens (`papers/ToMe_notes.md:73`)."""
+    """Size-weighted reductions used to combine merged tokens (ToMe https://arxiv.org/pdf/2210.09461 §2)."""
 
     def test_weighted_mean_with_unit_sizes_equals_mean(self, device):
         # Sizes of all-ones must reduce to the plain unweighted mean.
@@ -215,7 +215,7 @@ class TestUnmerge:
         torch.testing.assert_close(compiled(x, sm), M.unmerge(x, sm))
 
 
-# ---------- merge() / unmerge() — None source-matrix short-circuit (gap C2) ----------
+# ---------- merge() / unmerge() — None source-matrix short-circuit ----------
 
 
 class TestNoneSourceMatrix:
@@ -389,7 +389,7 @@ class TestBipartite:
                 assert sm[b, k, 2 * k + 1], f"b-token at pos {2 * k + 1} not at slot {k}"  # b-tokens at their own l
 
 
-# ---------- Bipartite r= parameter (gap A5) ----------
+# ---------- Bipartite r= parameter ----------
 
 
 class TestBipartiteR:

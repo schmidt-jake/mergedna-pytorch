@@ -1,4 +1,4 @@
-"""Unit tests for `mergedna.nn.soft_merge` (gap A2)."""
+"""Unit tests for `mergedna.nn.soft_merge`."""
 
 import pytest
 import torch

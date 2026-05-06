@@ -3,12 +3,14 @@
 Pure functions, pure inputs — no model state. Lifted out of `MergeDNA` so each can be unit-tested
 in isolation (Monte Carlo / chi-square distribution checks) and reused across the three passes.
 
-- `sample_compression_target_l`: variable-rate L target per `papers/MergeDNA_notes.md:39, 158`
-  (Gaussian centred at N/2, clipped to [0.4N, 0.6N]).
+- `sample_compression_target_l`: variable-rate L target per MergeDNA
+  (https://arxiv.org/pdf/2511.14806 §3.2 "Variable-rate compression"); Gaussian centred at N/2,
+  clipped to [0.4N, 0.6N].
 - `uniform_r_schedule`: split `N − target_L` across local-encoder layers; carry overflow forward
   when a layer's clamp would otherwise truncate the global target.
-- `sample_amtm_mask`: 1/g-weighted multinomial without replacement
-  (`papers/MergeDNA_notes.md:175-186`); raises on out-of-range `k`.
+- `sample_amtm_mask`: 1/g-weighted multinomial without replacement (MergeDNA
+  https://arxiv.org/pdf/2511.14806 §3.3 "Adaptive Masked Token Modeling"); raises on
+  out-of-range `k`.
 """
 
 import torch
@@ -30,7 +32,8 @@ def sample_compression_target_l(n: int, *, sigma_frac: float = 0.05, device: tor
 def uniform_r_schedule(n: int, target_l: int, *, num_layers: int) -> list[int]:
     """Distribute `n − target_l` reductions across `num_layers` with overflow carry-forward.
 
-    Per `papers/MergeDNA_notes.md:46`, the paper pins overall `N → N/2` but doesn't specify the
+    The MergeDNA paper (https://arxiv.org/pdf/2511.14806 §3.2) pins overall `N → N/2` but
+    doesn't specify the
     per-layer schedule. Default to uniform: `r_l = (n − target_l) / num_layers`. If a layer's
     intended `r_l` would consume more than the surviving sequence allows, clamp it to
     `current_seq_len − 1` (always leave at least one token) and **carry the surplus to the next
@@ -60,7 +63,8 @@ def sample_amtm_mask(weights: torch.Tensor, k: int) -> torch.Tensor:
 
     `weights` is `(*B, L)` non-negative; returns a `(*B, L)` bool tensor with exactly `k` Trues
     per row. Raises `ValueError` on `k < 0` or `k > L` — the caller passes a bad budget rather
-    than relying on silent clamping (mirrors `papers/MergeDNA_notes.md:175-186` which spells out
+    than relying on silent clamping (mirrors MergeDNA https://arxiv.org/pdf/2511.14806 §3.3
+    which spells out
     `K` as a deliberate hyperparameter).
     """
     *B, L = weights.shape

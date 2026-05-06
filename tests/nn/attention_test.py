@@ -4,7 +4,7 @@ import pytest
 import torch
 from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, block_local_attn_mask
 
-# ---------- block_local_attn_mask (gap A1) ----------
+# ---------- block_local_attn_mask ----------
 
 
 class TestBlockLocalMask:

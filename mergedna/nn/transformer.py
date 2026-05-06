@@ -35,14 +35,15 @@ class TransformerEncoderLayer(torch.nn.Module):
         # x: (*B, S, D)
         # Peek at `counts` (threaded by TransformerEncoder for proportional attention) and reuse it
         # as the per-input-token weights for the size-weighted merge — matches ToMe's combine rule
-        # (`papers/ToMe_notes.md:73`). When `counts` isn't provided, weighted_mean with sizes=None
+        # (ToMe https://arxiv.org/pdf/2210.09461 §2 "Token sizes"). When `counts` isn't provided,
+        # weighted_mean with sizes=None
         # defaults to ones, equivalent to plain mean.
         sizes = attn_kwargs.get("counts")  # (*B, S) or None
         x = x + self.attention(x, **attn_kwargs)
         if merge_tokens:
-            # `merger_r` (gap D1/D2) lets the parent encoder pick a per-layer reduction count from
-            # a global L target; it's forwarded only when set so mergers without an `r=` kwarg
-            # remain unaffected.
+            # `merger_r` lets the parent encoder pick a per-layer reduction count from a global
+            # L target; it's forwarded only when set so mergers without an `r=` kwarg remain
+            # unaffected.
             merger_kwargs = {"r": merger_r} if merger_r is not None else {}
             source_matrix = self.token_merger(self.merge_proj(x), **merger_kwargs)  # (*B, L, S)
             x = merge.merge(x, source_matrix, sizes=sizes, reduce="weighted_mean")  # (*B, L, D)
@@ -60,7 +61,8 @@ class TransformerDecoderLayer(torch.nn.Module):
 
         Unmerging from the encoder's source matrix happens once in the encapsulating
         `TransformerDecoder` after all layers, so decoder depth is now decoupled from
-        encoder depth (paper's `Ẑ_N = Sᵀ Ẑ_L` formulation, see `papers/MergeDNA_notes.md:75`).
+        encoder depth (paper's `Ẑ_N = Sᵀ Ẑ_L` formulation; MergeDNA
+        https://arxiv.org/pdf/2511.14806 §3).
 
         NOTE: the attention and MLP modules must perform their own layer normalization.
         """
@@ -92,13 +94,14 @@ class TransformerEncoder(torch.nn.Module):
         """Run the encoder; thread `counts` through every layer's attention and merge.
 
         `counts` is the per-token "how many original positions does this token represent" used by
-        ToMe's proportional attention (`papers/ToMe_notes.md:65-74`). Caller may pass `counts` from
-        an earlier module (so the latent encoder sees ≈2 instead of 1 after the local encoder
-        compressed by half, etc.); when `None`, defaults to ones. The final cumulative `counts` is
-        returned so the next module can continue the chain — fixes gap B1.
+        ToMe's proportional attention (https://arxiv.org/pdf/2210.09461 §3 "Proportional
+        Attention"). Caller may pass `counts` from an earlier module (so the latent encoder sees
+        ≈2 instead of 1 after the local encoder compressed by half, etc.); when `None`, defaults
+        to ones. The final cumulative `counts` is returned so the next module can continue the
+        chain.
 
-        `r_schedule` (gap D1/D2) is an optional per-layer list of merge-reduction counts; when
-        set, layer `l` calls its merger with `r=r_schedule[l]`. Mergers without an `r=` kwarg are
+        `r_schedule` is an optional per-layer list of merge-reduction counts; when set, layer
+        `l` calls its merger with `r=r_schedule[l]`. Mergers without an `r=` kwarg are
         unaffected. Length must equal the number of layers.
         """
         *B, S, _ = x.shape
@@ -139,12 +142,12 @@ class TransformerDecoder(torch.nn.Module):
         `source_matrix` has shape `(*B, L_out, L_in)` where `L_in == x.shape[-2]` and `L_out` is
         the post-unmerge length. When `None`, the decoder runs as a plain transformer at fixed
         length (no unmerge). Decoder depth is independent of how many encoder layers contributed
-        to `source_matrix` — see `papers/MergeDNA_notes.md:75`.
+        to `source_matrix` — see MergeDNA (https://arxiv.org/pdf/2511.14806 §3).
 
         `counts` overrides the proportional-attention size vector. When omitted, falls back to
         `source_matrix.sum(-1)`. Caller passes `counts` explicitly when the cumulative size is
         determined by upstream modules (e.g. the latent decoder, where each K-token represents
-        many original N-positions, not just `S_latent.sum(-1)` L-tokens) — gap B2.
+        many original N-positions, not just `S_latent.sum(-1)` L-tokens).
         """
         if counts is None and source_matrix is not None:
             counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L_in)

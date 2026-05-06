@@ -30,7 +30,7 @@ def block_local_attn_mask(
     `i // window_size == j // window_size`. Trailing tokens in a partial last window can only
     attend to each other. The mask is `lru_cache`-keyed on `(seq_len, window_size, device,
     dtype)`, so threading it through every layer of a stacked module is free after the first
-    call. Used by the local encoder/decoder per `papers/MergeDNA_notes.md:60, 95, 119`.
+    call. Used by the local encoder/decoder per MergeDNA (https://arxiv.org/pdf/2511.14806 §3).
     """
     idx = torch.arange(seq_len, device=device)
     return ((idx.unsqueeze(-1) // window_size) == (idx.unsqueeze(0) // window_size)).to(dtype)
@@ -39,10 +39,10 @@ def block_local_attn_mask(
 class BlockLocalSelfAttention(torch.nn.Module):
     """Wraps a self-attention module so each call builds a window-local `attn_mask`.
 
-    Composition over inheritance — see `.claude/CLAUDE.md`. The wrapped attention must accept
-    `attn_mask` (the standard SDPA path); other kwargs (e.g. `counts` for `proportional_sdpa`)
-    pass through untouched. Sequence length can vary across calls (variable-rate compression),
-    and the cached mask helper covers that.
+    Composition over inheritance. The wrapped attention must accept `attn_mask` (the standard
+    SDPA path); other kwargs (e.g. `counts` for `proportional_sdpa`) pass through untouched.
+    Sequence length can vary across calls (variable-rate compression), and the cached mask helper
+    covers that.
     """
 
     def __init__(self, attention: torch.nn.Module, window_size: int) -> None:

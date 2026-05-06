@@ -4,10 +4,10 @@ import torch
 
 
 class SinusoidalPE(torch.nn.Module):
-    """Standard Vaswani-style sinusoidal positional encoding (`papers/MergeDNA_notes.md` §4).
+    """Standard Vaswani-style sinusoidal positional encoding.
 
     Pluggable seam — drop in a different position-encoding Module (RoPE, ALiBi, learned PE) at
-    `MergeDNA(pos_emb=...)` to swap the behaviour without touching `MergeDNA._embed`. This Module
+    `MergeDNA(pos_emb=...)` to swap the behavior without touching `MergeDNA._embed`. This Module
     is stateless: PE is recomputed per call using the input's shape, device, and dtype, so a
     single instance handles any sequence length.
     """

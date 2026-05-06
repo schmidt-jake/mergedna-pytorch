@@ -51,7 +51,7 @@ def _make_layer(d: int, *, device: torch.device | None = None) -> TransformerEnc
         attention=_RecordingAttention(d),
         token_merger=M.Bipartite(),
         mlp=torch.nn.Linear(d, d),
-        # Decoupled grouping projection at d' << D (gap A4, papers/DTEM_notes.md:49-52).
+        # Decoupled grouping projection at d' << D (DTEM https://arxiv.org/pdf/2412.10569 §3.1).
         merge_proj=torch.nn.Linear(d, max(d // 2, 1)),
     )
     if device is not None:
@@ -161,7 +161,7 @@ class TestTransformerLayer:
         torch.testing.assert_close(sm_c, sm_e)
 
 
-# ---------- merge_tokens=False no-op path (gap C2) ----------
+# ---------- merge_tokens=False no-op path ----------
 
 
 class TestNoMergePath:
@@ -202,7 +202,7 @@ class TestNoMergePath:
         assert sms == [None, None, None]
 
 
-# ---------- asymmetric encoder/decoder depths (gap A3) ----------
+# ---------- asymmetric encoder/decoder depths ----------
 
 
 class TestAsymmetricDepths:
@@ -308,7 +308,7 @@ class TestTransformer:
         out, sms, counts = block(x)
         assert out.shape == (2, N // 4, D)
         assert len(sms) == 2
-        assert counts.shape == (2, N // 4)  # counts threaded out of the encoder (gap B1)
+        assert counts.shape == (2, N // 4)  # counts threaded out of the encoder
 
     def test_norm_is_applied(self, device):
         D = 4

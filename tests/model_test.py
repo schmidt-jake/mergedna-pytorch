@@ -18,7 +18,7 @@ _GENOME_FASTA = Path(__file__).parent / "data" / "hs1_chr1_sample.fa"
 
 
 def _load_dna_tokens(fasta: Path) -> torch.Tensor:
-    """Load a FASTA file (single record), upper-case it, and tokenise A/C/G/T → 0/1/2/3."""
+    """Load a FASTA file (single record), upper-case it, and tokenize A/C/G/T → 0/1/2/3."""
     bases: list[int] = []
     for line in fasta.read_text().splitlines():
         if line.startswith(">") or not line:
@@ -40,10 +40,10 @@ _LOCAL_WINDOW_SIZE = 16
 
 
 def _grouping_dim(d_model: int) -> int:
-    """DTEM-style decoupled grouping projection dim d' << D (papers/DTEM_notes.md:104-113).
+    """DTEM-style decoupled grouping projection dim d' << D.
 
-    DTEM uses 64 for ViT-S/B (D=384/768) and 128 for ViT-L (D=1024). For the small test
-    config (D=64) we use 16, keeping the same ~D/4 ratio.
+    DTEM (https://arxiv.org/pdf/2412.10569 §4.1) uses 64 for ViT-S/B (D=384/768) and 128 for
+    ViT-L (D=1024). For the small test config (D=64) we use 16, keeping the same ~D/4 ratio.
     """
     return max(16, d_model // 4)
 
@@ -53,8 +53,8 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
         embedder=torch.nn.Embedding(4, d_model),
         local_encoder=TransformerEncoder(
             TransformerEncoderLayer(
-                # Local-window self-attention (paper's Local Encoder primitive,
-                # papers/MergeDNA_notes.md:60). Wraps plain SDPA-based MHSA.
+                # Local-window self-attention (MergeDNA's Local Encoder primitive,
+                # https://arxiv.org/pdf/2511.14806 §3). Wraps plain SDPA-based MHSA.
                 attention=BlockLocalSelfAttention(
                     MultiHeadSelfAttention(
                         qkv_proj=torch.nn.Linear(d_model, d_model * 3),
@@ -63,10 +63,11 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                     ),
                     window_size=_LOCAL_WINDOW_SIZE,
                 ),
-                # `LocalSoftSTE` (gap A2): hard-merge forward identical to `LocalAllToAll`, but
-                # backward routes gradient through DTEM soft grouping so `merge_proj` learns
-                # *which* tokens to group together (paper's "differentiable tokenizer" claim).
-                # Per-layer `r` is supplied by `MergeDNA.mtr_pass`'s global Gaussian-L sampler.
+                # `LocalSoftSTE`: hard-merge forward identical to `LocalAllToAll`, but backward
+                # routes gradient through DTEM soft grouping so `merge_proj` learns *which*
+                # tokens to group together (MergeDNA's "differentiable tokenizer" claim,
+                # https://arxiv.org/pdf/2511.14806 §3). Per-layer `r` is supplied by
+                # `MergeDNA.mtr_pass`'s global Gaussian-L sampler.
                 token_merger=LocalSoftSTE(window_size=_LOCAL_WINDOW_SIZE),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
@@ -118,7 +119,8 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
         ),
         local_decoder=TransformerDecoder(
             TransformerDecoderLayer(
-                # Local Decoder mirrors Local Encoder's window structure (papers/MergeDNA_notes.md:88).
+                # Local Decoder mirrors Local Encoder's window structure
+                # (MergeDNA https://arxiv.org/pdf/2511.14806 §3).
                 attention=BlockLocalSelfAttention(
                     MultiHeadSelfAttention(
                         qkv_proj=torch.nn.Linear(d_model, d_model * 3),
@@ -210,8 +212,8 @@ def test_compute_loss_finite(device: torch.device) -> None:
     """All three pre-training-loss passes return a finite scalar and back-propagate.
 
     Every learnable parameter must receive finite gradient — including `merge_proj.*`, since the
-    local encoder now uses `LocalSoftSTE` (gap A2) which routes gradient through DTEM soft
-    grouping. This pins the paper's "differentiable tokenizer" claim as a regression check.
+    local encoder uses `LocalSoftSTE` which routes gradient through DTEM soft grouping. This
+    pins the MergeDNA paper's "differentiable tokenizer" claim as a regression check.
     """
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)

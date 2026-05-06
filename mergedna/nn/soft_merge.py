@@ -1,15 +1,16 @@
 """DTEM-style differentiable token grouping.
 
 `soft_grouping` is the full iterative top-r relaxation from DTEM
-(`papers/DTEM_notes.md:56-73`): at each of `r` steps, a softmax over A→B pair scores produces a
-relaxed assignment, then the next step suppresses A-rows that are already softly assigned. The
-limit `tau → 0` recovers ToMe's hard top-r BSM.
+(https://arxiv.org/pdf/2412.10569 §3.2; reference impl
+https://github.com/movinghoon/dtem): at each of `r` steps, a softmax over A→B pair scores
+produces a relaxed assignment, then the next step suppresses A-rows that are already softly
+assigned. The limit `tau → 0` recovers ToMe's hard top-r BSM.
 
 `SoftBipartiteSTE` and `LocalSoftSTE` plug `soft_grouping` into the existing hard-merge pipeline
 via a straight-through estimator: the forward pass returns a *hard* boolean source matrix (so the
 rest of the model — `merge.merge`, decoder unmerge, etc. — sees ordinary length-reducing
 semantics), but the gradient w.r.t. the scoring features flows through the soft adjacency. This
-finally honours the paper's "differentiable tokenizer" claim — the upstream `merge_proj` learns
+honors the MergeDNA paper's "differentiable tokenizer" claim — the upstream `merge_proj` learns
 *which* tokens to group together, not just how their features are averaged afterwards.
 """
 
@@ -28,7 +29,7 @@ def soft_grouping(
 ) -> torch.Tensor:
     """Iterative relaxed top-r selection of `r` distinct A→B edges.
 
-    Per `papers/DTEM_notes.md:56-73`:
+    Per DTEM (https://arxiv.org/pdf/2412.10569 §3.2):
 
         Aᵗ = softmax(prescale · Sᵗ / tau)              # over the B axis
         sᵗ⁺¹ = sᵗ + log(1 − Aᵗ.sum(dim=B))             # suppress already-picked A rows
@@ -41,7 +42,7 @@ def soft_grouping(
     so the `r` selections remain distinct. The clip with stop-grad keeps each A-row's outbound
     mass ≤ 1 — matches DTEM's reachability-free continuous relaxation.
 
-    `tau = 0.1`, `prescale = 0.1` are DTEM's defaults (`papers/DTEM_notes.md:104-113`).
+    `tau = 0.1`, `prescale = 0.1` are DTEM's defaults (https://arxiv.org/pdf/2412.10569 §4.1).
 
     Internal math runs in fp32 regardless of caller dtype: BF16 has insufficient precision near
     1.0 for `(1 − mass).log()` (the suppression step pushes mass close to 1, and BF16 rounds
@@ -93,8 +94,8 @@ class SoftBipartiteSTE:
     gradient w.r.t. the input scoring features flows through `soft_grouping`'s differentiable
     relaxation, so the tokenizer projection upstream learns *which* tokens to group together.
 
-    Composition over inheritance — see `.claude/CLAUDE.md`. Holds a `Bipartite` instance
-    internally for the hard forward path; `soft_grouping` provides the backward path.
+    Composition over inheritance. Holds a `Bipartite` instance internally for the hard forward
+    path; `soft_grouping` provides the backward path.
     """
 
     def __init__(
@@ -137,10 +138,10 @@ class LocalSoftSTE:
     `merge_proj` via per-window alternating-partition soft grouping — the same DTEM relaxation
     as `SoftBipartiteSTE`, applied independently within each window.
 
-    Closes the paper's "differentiable tokenizer" claim for the local encoder
-    (`papers/MergeDNA_notes.md:122` + `papers/DTEM_notes.md:56-73`). Trailing partial-window
-    tokens (when `S % W != 0`) are treated as fixed: they receive no soft gradient, matching the
-    forward path's "stay as singletons" rule.
+    Honors the MergeDNA paper's "differentiable tokenizer" claim for the local encoder
+    (https://arxiv.org/pdf/2511.14806 §3 + DTEM https://arxiv.org/pdf/2412.10569 §3.2). Trailing
+    partial-window tokens (when `S % W != 0`) are treated as fixed: they receive no soft
+    gradient, matching the forward path's "stay as singletons" rule.
     """
 
     def __init__(
