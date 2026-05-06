@@ -47,11 +47,17 @@ class MergeDNA(torch.nn.Module):
 
     def _encode(
         self, z: torch.Tensor, *, local_merge: bool, latent_merge: bool
-    ) -> tuple[torch.Tensor, list[torch.Tensor | None], list[torch.Tensor | None]]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor | None], list[torch.Tensor | None], torch.Tensor]:
+        """Encode `z`, threading proportional-attention `counts` from local to latent encoder.
+
+        Returns `(z, local_sms, latent_sms, counts)` where `counts` is the cumulative per-token
+        size at the latent encoder's output — needed to chain into the decoder so proportional
+        attention stays calibrated past module boundaries (gap B1).
+        """
         # z: (B, N, D) -> (B, K, D) with K <= L <= N depending on the merge flags.
-        z, local_sms = self.local_encoder(z, merge_tokens=local_merge)
-        z, latent_sms = self.latent_encoder(z, merge_tokens=latent_merge)
-        return z, local_sms, latent_sms
+        z, local_sms, counts = self.local_encoder(z, merge_tokens=local_merge)
+        z, latent_sms, counts = self.latent_encoder(z, counts=counts, merge_tokens=latent_merge)
+        return z, local_sms, latent_sms, counts
 
     def _decode(
         self,
@@ -66,8 +72,17 @@ class MergeDNA(torch.nn.Module):
         # the corresponding encoder didn't merge; the decoder runs as a plain transformer.
         S_latent = self._compose_source_matrices(latent_sms) if latent_sms[0] is not None else None
         S_local = self._compose_source_matrices(local_sms) if local_sms[0] is not None else None
-        z = self.latent_decoder(z, source_matrix=S_latent)
-        z = self.local_decoder(z, source_matrix=S_local)
+        # counts at L = how many original N-positions each L-token represents.
+        counts_at_L = S_local.float().sum(dim=-1).to(z.dtype) if S_local is not None else None
+        # counts at K = cumulative back to N (B2): combine S_latent (K←L) with counts_at_L.
+        if S_latent is not None and counts_at_L is not None:
+            counts_at_K = (S_latent.float() @ counts_at_L.unsqueeze(-1)).squeeze(-1).to(z.dtype)
+        elif S_latent is not None:
+            counts_at_K = S_latent.float().sum(dim=-1).to(z.dtype)
+        else:
+            counts_at_K = None
+        z = self.latent_decoder(z, source_matrix=S_latent, counts=counts_at_K)
+        z = self.local_decoder(z, source_matrix=S_local, counts=counts_at_L)
         return z @ self.embedder.weight.T  # (B, N, V)
 
     def forward(
@@ -80,7 +95,7 @@ class MergeDNA(torch.nn.Module):
     ) -> torch.Tensor:
         # x: (B, N) int -> logits: (B, N, V).
         z = self._embed(x, mask)
-        z, local_sms, latent_sms = self._encode(z, local_merge=local_merge, latent_merge=latent_merge)
+        z, local_sms, latent_sms, _ = self._encode(z, local_merge=local_merge, latent_merge=latent_merge)
         return self._decode(z, local_sms, latent_sms)
 
     def compute_loss(self, x: torch.Tensor, *, lambda_latent: float = 0.25) -> torch.Tensor:
@@ -89,15 +104,15 @@ class MergeDNA(torch.nn.Module):
 
         # Pass 1: L_MTR — local merging only; full reconstruction CE.
         z = self._embed(x)
-        z_l, local_sms_p1, latent_sms_p1 = self._encode(z, local_merge=True, latent_merge=False)
+        z_l, local_sms_p1, latent_sms_p1, _ = self._encode(z, local_merge=True, latent_merge=False)
         logits_p1 = self._decode(z_l, local_sms_p1, latent_sms_p1)  # (B, N, V)
         L_mtr = F.cross_entropy(logits_p1.transpose(1, 2), targets)
 
         # Pass 2: L'_MTR — latent merging too; φ frozen (no_grad through embedder + local encoder).
         with torch.no_grad():
             z_p2 = self._embed(x)
-            z_l_p2, local_sms_p2 = self.local_encoder(z_p2, merge_tokens=True)
-        z_k_p2, latent_sms_p2 = self.latent_encoder(z_l_p2, merge_tokens=True)
+            z_l_p2, local_sms_p2, counts_l_p2 = self.local_encoder(z_p2, merge_tokens=True)
+        z_k_p2, latent_sms_p2, _ = self.latent_encoder(z_l_p2, counts=counts_l_p2, merge_tokens=True)
         logits_p2 = self._decode(z_k_p2, local_sms_p2, latent_sms_p2)
         L_mtr_prime = F.cross_entropy(logits_p2.transpose(1, 2), targets)
 

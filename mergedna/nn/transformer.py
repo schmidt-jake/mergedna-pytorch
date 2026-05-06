@@ -72,12 +72,24 @@ class TransformerEncoder(torch.nn.Module):
         self.norm = norm
 
     def forward(
-        self, x: torch.Tensor, *, merge_tokens: bool = True, **attn_kwargs: Any
-    ) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
-        # Running per-token counts so each layer's attention sees the proportional weight of its
-        # inputs (used by ToMe `proportional_sdpa`; ignored by attention fns that don't accept it).
+        self,
+        x: torch.Tensor,
+        *,
+        counts: torch.Tensor | None = None,
+        merge_tokens: bool = True,
+        **attn_kwargs: Any,
+    ) -> tuple[torch.Tensor, list[torch.Tensor | None], torch.Tensor]:
+        """Run the encoder; thread `counts` through every layer's attention and merge.
+
+        `counts` is the per-token "how many original positions does this token represent" used by
+        ToMe's proportional attention (`papers/ToMe_notes.md:65-74`). Caller may pass `counts` from
+        an earlier module (so the latent encoder sees ≈2 instead of 1 after the local encoder
+        compressed by half, etc.); when `None`, defaults to ones. The final cumulative `counts` is
+        returned so the next module can continue the chain — fixes gap B1.
+        """
         *B, S, _ = x.shape
-        counts = x.new_ones(*B, S)  # (*B, S); each input token represents one base initially.
+        if counts is None:
+            counts = x.new_ones(*B, S)  # (*B, S); each input token represents one base initially.
         source_matrices: list[torch.Tensor | None] = []
         for layer in self.layers:
             x, source_matrix = layer(x, counts=counts, merge_tokens=merge_tokens, **attn_kwargs)
@@ -88,7 +100,7 @@ class TransformerEncoder(torch.nn.Module):
                 counts = (source_matrix.float() @ counts.unsqueeze(-1).float()).squeeze(-1).to(x.dtype)
         if self.norm is not None:
             x = self.norm(x)
-        return x, source_matrices
+        return x, source_matrices, counts
 
 
 class TransformerDecoder(torch.nn.Module):
@@ -102,6 +114,7 @@ class TransformerDecoder(torch.nn.Module):
         x: torch.Tensor,
         *,
         source_matrix: torch.Tensor | None = None,
+        counts: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run all decoder layers at fixed length, then unmerge once with `source_matrix`.
@@ -110,11 +123,15 @@ class TransformerDecoder(torch.nn.Module):
         the post-unmerge length. When `None`, the decoder runs as a plain transformer at fixed
         length (no unmerge). Decoder depth is independent of how many encoder layers contributed
         to `source_matrix` — see `papers/MergeDNA_notes.md:75`.
+
+        `counts` overrides the proportional-attention size vector. When omitted, falls back to
+        `source_matrix.sum(-1)`. Caller passes `counts` explicitly when the cumulative size is
+        determined by upstream modules (e.g. the latent decoder, where each K-token represents
+        many original N-positions, not just `S_latent.sum(-1)` L-tokens) — gap B2.
         """
-        if source_matrix is not None:
-            # Each input token represents `source_matrix.sum(-1)` source positions; that's the
-            # proportional-attention `counts` used by every layer in this decoder.
+        if counts is None and source_matrix is not None:
             counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L_in)
+        if counts is not None:
             attn_kwargs = {**attn_kwargs, "counts": counts}
         for layer in self.layers:
             x = layer(x, **attn_kwargs)

@@ -174,15 +174,17 @@ class TestNoMergePath:
         assert sm is None
         assert out.shape == (2, N, D)  # length preserved
 
-    def test_decoder_layer_handles_none(self, device):
-        from mergedna.nn.transformer import TransformerDecoderLayer
+    def test_decoder_handles_none_source_matrix(self, device):
+        from mergedna.nn.transformer import TransformerDecoder, TransformerDecoderLayer
 
         D = 4
         x = torch.randn(2, 8, D, device=device)
-        attn = _LinearAttn(torch.nn.Linear(D, D).to(device))
-        mlp = torch.nn.Linear(D, D).to(device)
-        layer = TransformerDecoderLayer(attention=attn, mlp=mlp).to(device)
-        out = layer(x, source_matrix=None)
+        layer = TransformerDecoderLayer(
+            attention=_LinearAttn(torch.nn.Linear(D, D).to(device)),
+            mlp=torch.nn.Linear(D, D).to(device),
+        )
+        block = TransformerDecoder(layer=layer, num_layers=2).to(device)
+        out = block(x, source_matrix=None)
         # No unmerge → length preserved at S = 8.
         assert out.shape == x.shape
 
@@ -194,7 +196,7 @@ class TestNoMergePath:
         N, D = 32, 4
         x = torch.randn(2, N, D, device=device)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=3).to(device)
-        out, sms = block(x, merge_tokens=False)
+        out, sms, _ = block(x, merge_tokens=False)
         assert out.shape == x.shape
         assert sms == [None, None, None]
 
@@ -224,7 +226,7 @@ class TestAsymmetricDepths:
             num_layers=dec_layers,
         ).to(device)
 
-        z, sms = enc(x)  # (2, L, D), [layer-wise S]
+        z, sms, _ = enc(x)  # (2, L, D), [layer-wise S], counts
         # Compose layer-wise S into one cumulative (B, L, N) bool source matrix, mirroring
         # MergeDNA._compose_source_matrices.
         S = sms[0].float()
@@ -250,6 +252,49 @@ class TestAsymmetricDepths:
         assert out.shape == x.shape
 
 
+# ---------- counts threading across modules (gaps B1 + B2) ----------
+
+
+class TestCountsThreading:
+    """Counts threading regression suite.
+
+    `counts` must be returned by the encoder and accepted by the next module so proportional
+    attention sees the right size past module boundaries.
+    """
+
+    def test_encoder_returns_counts_conserving_total_size(self, device):
+        from mergedna.nn.transformer import TransformerEncoder
+
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
+        _, _, counts = block(x)
+        # Total weight is conserved: sum of per-token counts at output equals the original N.
+        torch.testing.assert_close(counts.sum(dim=-1), torch.full((2,), float(N), device=device))
+
+    def test_encoder_accepts_counts_input(self, device):
+        from mergedna.nn.transformer import TransformerEncoder
+
+        N, D = 16, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=1).to(device)
+        # If we pre-claim each input token represents 3 originals, total should be conserved at 3N.
+        starting_counts = torch.full((2, N), 3.0, device=device)
+        _, _, counts = block(x, counts=starting_counts)
+        torch.testing.assert_close(counts.sum(dim=-1), torch.full((2,), float(3 * N), device=device))
+
+    def test_encoder_no_merge_passes_counts_through(self, device):
+        from mergedna.nn.transformer import TransformerEncoder
+
+        N, D = 8, 4
+        x = torch.randn(2, N, D, device=device)
+        block = TransformerEncoder(layer=_make_layer(D), num_layers=3).to(device)
+        starting_counts = torch.full((2, N), 5.0, device=device)
+        _, sms, counts = block(x, counts=starting_counts, merge_tokens=False)
+        assert sms == [None, None, None]
+        torch.testing.assert_close(counts, starting_counts)
+
+
 # ---------- TransformerEncoder ----------
 
 
@@ -259,22 +304,23 @@ class TestTransformer:
         N, D = 16, 4
         x = torch.randn(2, N, D, device=device)  # (B, N, D)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
-        out, sms = block(x)
+        out, sms, counts = block(x)
         assert out.shape == (2, N // 4, D)
         assert len(sms) == 2
+        assert counts.shape == (2, N // 4)  # counts threaded out of the encoder (gap B1)
 
     def test_norm_is_applied(self, device):
         D = 4
         x = torch.randn(2, 8, D, device=device)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=1).to(device)
-        out_no_norm, _ = block(x)
+        out_no_norm, _, _ = block(x)
 
         class _AddOne(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 return x + 1.0
 
         block.norm = _AddOne()
-        out_with_norm, _ = block(x)
+        out_with_norm, _, _ = block(x)
         torch.testing.assert_close(out_with_norm, out_no_norm + 1.0)
 
     def test_layers_are_independent_clones(self, device):
@@ -290,7 +336,7 @@ class TestTransformer:
         N, D = 16, 4
         x = torch.randn(2, N, D, device=device, requires_grad=True)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=2, norm=torch.nn.LayerNorm(D)).to(device)
-        out, _ = block(x)
+        out, _, _ = block(x)
         out.sum().backward()
         assert x.grad is not None
         assert torch.isfinite(x.grad).all()
@@ -308,7 +354,7 @@ class TestTransformer:
         for dtype in autocast_dtypes:
             with subtests.test(dtype=str(dtype)):
                 with torch.autocast(device_type=device.type, dtype=dtype):
-                    out, _ = block(x)
+                    out, _, _ = block(x)
                 assert out.shape == (2, N // 4, D)
                 assert torch.isfinite(out).all()
 
@@ -317,6 +363,6 @@ class TestTransformer:
         x = torch.randn(2, N, D, device=device)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=2).to(device)
         compiled = torch.compile(block, fullgraph=True, dynamic=False, backend="eager")
-        out_c, _ = compiled(x)
-        out_e, _ = block(x)
+        out_c, _, _ = compiled(x)
+        out_e, _, _ = block(x)
         torch.testing.assert_close(out_c, out_e)
