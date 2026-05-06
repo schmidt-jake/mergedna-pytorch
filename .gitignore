@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Reference papers (large PDFs); notes alongside them are tracked.
+papers/*.pdf
