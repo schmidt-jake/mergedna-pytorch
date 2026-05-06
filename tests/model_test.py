@@ -170,3 +170,92 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
         f"Failed to overfit batch: best {window}-step moving-average loss {best_avg:.4f} "
         f"not below {threshold} (initial loss {losses[0]:.4f}, final loss {losses[-1]:.4f})"
     )
+
+
+# ---------- shape / forward sanity ----------
+
+
+def test_forward_shape(device: torch.device) -> None:
+    """Smoke test: a freshly-constructed MergeDNA accepts (B, N) ints and emits (B, N, V) logits."""
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads).to(device)
+    x = torch.randint(0, 4, (2, 64), device=device)
+    logits = model(x)
+    assert logits.shape == (2, 64, 4)
+    assert torch.isfinite(logits).all()
+
+
+def test_compute_loss_finite(device: torch.device) -> None:
+    """All three pre-training-loss passes return a finite scalar and back-propagate.
+
+    Excludes `merge_proj` weights from the all-must-have-grad assertion — the default token
+    mergers (`Bipartite`, `LocalAllToAll`) build their source matrix via a non-differentiable
+    `argmax`/`topk`, so gradient doesn't flow through the grouping projection. DTEM's
+    `SoftBipartiteSTE` (gap A2) would close that path; it isn't wired into the default factory.
+    """
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads).to(device)
+    x = torch.randint(0, 4, (2, 64), device=device)
+    loss = model.compute_loss(x)
+    assert loss.ndim == 0
+    assert torch.isfinite(loss).item()
+    loss.backward()
+    for name, p in model.named_parameters():
+        if "merge_proj." in name:
+            continue
+        assert p.grad is not None, f"no grad for {name}"
+        assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+
+
+def test_mask_embedding_receives_grad(device: torch.device) -> None:
+    """Gap C1 regression: the learnable [MASK] vector must accumulate gradient via the AMTM pass."""
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads).to(device)
+    x = torch.randint(0, 4, (2, 64), device=device)
+    model.compute_loss(x).backward()
+    assert model.mask_embedding.grad is not None
+    assert model.mask_embedding.grad.norm().item() > 0, "mask_embedding never received gradient"
+
+
+# ---------- AMP autocast / torch.compile coverage (gap F) ----------
+
+
+def test_compute_loss_amp_autocast(device: torch.device, autocast_dtypes, subtests) -> None:
+    """The 3-pass loss runs cleanly under bf16 autocast (and fp16 on CUDA) and produces finite grads."""
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads).to(device)
+    x = torch.randint(0, 4, (2, 64), device=device)
+    for dtype in autocast_dtypes:
+        with subtests.test(dtype=str(dtype)):
+            torch.manual_seed(0)
+            with torch.autocast(device_type=device.type, dtype=dtype):
+                loss = model.compute_loss(x)
+            assert torch.isfinite(loss).item()
+            # `compute_loss` calls .backward via the user; here just check the computation graph
+            # produces a usable loss tensor under autocast.
+            loss.backward()
+            for name, p in model.named_parameters():
+                # Same caveat as `test_compute_loss_finite`: hard mergers don't propagate
+                # gradient through `merge_proj`.
+                if p.grad is None:
+                    continue
+                assert torch.isfinite(p.grad).all(), f"non-finite grad in {name} under {dtype}"
+                p.grad = None  # reset for the next subtest
+
+
+def test_forward_compile_smoke(device: torch.device) -> None:
+    """`torch.compile` smoke check on the forward pass.
+
+    `fullgraph=True` is intentionally not requested here — `LocalAllToAll` calls `.item()` on a
+    sampler scalar and the multinomial path in `_sample_amtm_mask` are real graph-breaks. We
+    just want to confirm Dynamo doesn't crash and the compiled forward agrees with eager.
+    """
+    d_model, num_heads = 16, 2
+    model = _build_model(d_model, num_heads).to(device).eval()
+    x = torch.randint(0, 4, (1, 32), device=device)
+    compiled = torch.compile(model, dynamic=False, backend="eager")
+    torch.manual_seed(0)
+    out_eager = model(x)
+    torch.manual_seed(0)
+    out_compiled = compiled(x)
+    torch.testing.assert_close(out_eager, out_compiled)
