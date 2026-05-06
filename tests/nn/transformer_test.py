@@ -121,7 +121,7 @@ class TestTransformerLayer:
         # With zeroed attention, x is unchanged before merge_proj.
         torch.testing.assert_close(sm, M.Bipartite()(proj(x)))
 
-    def test_autograd(self, device):
+    def test_autograd(self, device, subtests):
         N, D = 8, 4
         x = torch.randn(2, N, D, device=device, requires_grad=True)
         layer = _make_layer(D, device=device)
@@ -134,8 +134,9 @@ class TestTransformerLayer:
         for name, p in layer.named_parameters():
             if name.startswith("merge_proj."):
                 continue
-            assert p.grad is not None, f"no grad for {name}"
-            assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+            with subtests.test(param=name):
+                assert p.grad is not None
+                assert torch.isfinite(p.grad).all()
 
     def test_amp_autocast(self, device, autocast_dtypes, subtests):
         N, D = 8, 4
@@ -333,7 +334,7 @@ class TestTransformer:
             for j in range(i + 1, len(weights)):
                 assert weights[i].data_ptr() != weights[j].data_ptr()
 
-    def test_autograd(self, device):
+    def test_autograd(self, device, subtests):
         N, D = 16, 4
         x = torch.randn(2, N, D, device=device, requires_grad=True)
         block = TransformerEncoder(layer=_make_layer(D), num_layers=2, norm=torch.nn.LayerNorm(D)).to(device)
@@ -345,8 +346,9 @@ class TestTransformer:
         for name, p in block.named_parameters():
             if ".merge_proj." in name:
                 continue
-            assert p.grad is not None, f"no grad for {name}"
-            assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
+            with subtests.test(param=name):
+                assert p.grad is not None
+                assert torch.isfinite(p.grad).all()
 
     def test_amp_autocast(self, device, autocast_dtypes, subtests):
         N, D = 16, 4

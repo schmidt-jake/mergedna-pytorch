@@ -3,7 +3,7 @@
 # Region of the human reference genome used by tests/model_test.py::test_overfit_batch.
 # Genome `hs1` = T2T-CHM13 v2.0, the latest complete human assembly hosted by UCSC.
 TEST_DATA_DIR := tests/data
-TEST_GENOME_FA := $(TEST_DATA_DIR)/hs1_chr1_sample.fa
+TEST_DNA_TXT := $(TEST_DATA_DIR)/hs1_chr1_sample.txt
 TEST_GENOME_GENOME := hs1
 TEST_GENOME_CHROM := chr1
 TEST_GENOME_START := 1000000
@@ -29,14 +29,14 @@ dev:
 tests:
 	uv run pytest tests
 
-test-data: $(TEST_GENOME_FA)
+test-data: $(TEST_DNA_TXT)
 
-$(TEST_GENOME_FA):
+$(TEST_DNA_TXT):
 	@mkdir -p $(TEST_DATA_DIR)
 	@echo "Downloading $(TEST_GENOME_GENOME) $(TEST_GENOME_CHROM):$(TEST_GENOME_START)-$(TEST_GENOME_END) from UCSC..."
-	@( echo '>$(TEST_GENOME_GENOME)|$(TEST_GENOME_CHROM):$(TEST_GENOME_START)-$(TEST_GENOME_END)'; \
-	   curl -fsSL 'https://api.genome.ucsc.edu/getData/sequence?genome=$(TEST_GENOME_GENOME);chrom=$(TEST_GENOME_CHROM);start=$(TEST_GENOME_START);end=$(TEST_GENOME_END)' \
-	     | sed -nE 's/.*"dna":[[:space:]]*"([A-Za-z]+)".*/\1/p' ) > $@
+	@curl -fsSL 'https://api.genome.ucsc.edu/getData/sequence?genome=$(TEST_GENOME_GENOME);chrom=$(TEST_GENOME_CHROM);start=$(TEST_GENOME_START);end=$(TEST_GENOME_END)' \
+	  | sed -nE 's/.*"dna":[[:space:]]*"([A-Za-z]+)".*/\1/p' \
+	  | tr '[:lower:]' '[:upper:]' > $@
 	@echo "Wrote $@ ($$(wc -c < $@) bytes)"
 
 update:

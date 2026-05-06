@@ -1,7 +1,10 @@
 """Shared fixtures for the mergedna test suite."""
 
+from pathlib import Path
+
 import pytest
 import torch
+from mergedna.nn.tokenizer import Tokenizer
 
 _DEVICES: list[str] = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -25,3 +28,21 @@ def autocast_dtypes(device: torch.device) -> list[torch.dtype]:
     if device.type == "cuda":
         dtypes.append(torch.float16)
     return dtypes
+
+
+@pytest.fixture(scope="session")
+def test_data_dir(pytestconfig: pytest.Config) -> Path:
+    """Directory holding regenerable test fixtures (populated via `make test-data`)."""
+    return pytestconfig.rootpath / "tests" / "data"
+
+
+@pytest.fixture(scope="session")
+def dna_tokens(test_data_dir: Path) -> torch.Tensor:
+    """Tokenized DNA sequence loaded from `make test-data`'s output file.
+
+    Skips the test if the file isn't present so the suite stays runnable on a fresh checkout.
+    """
+    path = test_data_dir / "hs1_chr1_sample.txt"
+    if not path.exists():
+        pytest.skip(f"Run `make test-data` to download the genome sample to {path}")
+    return Tokenizer.dna().from_file(path)

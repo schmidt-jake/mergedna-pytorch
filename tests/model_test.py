@@ -1,6 +1,3 @@
-from pathlib import Path
-
-import pytest
 import torch
 from mergedna.model import MergeDNA
 from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, proportional_sdpa
@@ -12,32 +9,6 @@ from mergedna.nn.transformer import (
     TransformerEncoderLayer,
 )
 
-# A/C/G/T → 0/1/2/3; N (and any other ambiguity codes) are filtered out before tokenizing.
-_BASE_TO_INT = {"A": 0, "C": 1, "G": 2, "T": 3}
-_GENOME_FASTA = Path(__file__).parent / "data" / "hs1_chr1_sample.fa"
-
-
-def _load_dna_tokens(fasta: Path) -> torch.Tensor:
-    """Load a FASTA file (single record), upper-case it, and tokenize A/C/G/T → 0/1/2/3."""
-    bases: list[int] = []
-    for line in fasta.read_text().splitlines():
-        if line.startswith(">") or not line:
-            continue
-        for ch in line.upper():
-            if ch in _BASE_TO_INT:
-                bases.append(_BASE_TO_INT[ch])
-    return torch.tensor(bases, dtype=torch.long)
-
-
-@pytest.fixture
-def dna_tokens() -> torch.Tensor:
-    if not _GENOME_FASTA.exists():
-        pytest.skip(f"Run `make test-data` to download the genome sample to {_GENOME_FASTA}")
-    return _load_dna_tokens(_GENOME_FASTA)
-
-
-_LOCAL_WINDOW_SIZE = 16
-
 
 def _grouping_dim(d_model: int) -> int:
     """DTEM-style decoupled grouping projection dim d' << D.
@@ -48,7 +19,7 @@ def _grouping_dim(d_model: int) -> int:
     return max(16, d_model // 4)
 
 
-def _build_model(d_model: int, num_heads: int) -> MergeDNA:
+def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> MergeDNA:
     return MergeDNA(
         embedder=torch.nn.Embedding(4, d_model),
         local_encoder=TransformerEncoder(
@@ -61,14 +32,14 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                         num_heads=num_heads,
                         out_proj=torch.nn.Linear(d_model, d_model),
                     ),
-                    window_size=_LOCAL_WINDOW_SIZE,
+                    window_size=window_size,
                 ),
                 # `LocalSoftSTE`: hard-merge forward identical to `LocalAllToAll`, but backward
                 # routes gradient through DTEM soft grouping so `merge_proj` learns *which*
                 # tokens to group together (MergeDNA's "differentiable tokenizer" claim,
                 # https://arxiv.org/pdf/2511.14806 §3). Per-layer `r` is supplied by
                 # `MergeDNA.mtr_pass`'s global Gaussian-L sampler.
-                token_merger=LocalSoftSTE(window_size=_LOCAL_WINDOW_SIZE),
+                token_merger=LocalSoftSTE(window_size=window_size),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
                     torch.nn.Linear(d_model, d_model * 4),
@@ -127,7 +98,7 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
                         num_heads=num_heads,
                         out_proj=torch.nn.Linear(d_model, d_model),
                     ),
-                    window_size=_LOCAL_WINDOW_SIZE,
+                    window_size=window_size,
                 ),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),
@@ -139,12 +110,12 @@ def _build_model(d_model: int, num_heads: int) -> MergeDNA:
             num_layers=2,
         ),
         # Block-local attention requires per-layer L to stay a multiple of window_size.
-        r_align=_LOCAL_WINDOW_SIZE,
+        r_align=window_size,
     )
 
 
 def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
-    batch_size, sequence_length = 2, 64
+    batch_size, sequence_length = 8, 256
     d_model, num_heads = 64, 4
     model = _build_model(d_model, num_heads).to(device)
 
@@ -186,7 +157,7 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
     # Reconstruction accuracy: after overfitting, the deterministic forward pass must recover
     # every base. Random baseline = 25%. This pins that the merge -> unmerge pipeline can carry
     # enough information end-to-end to perfectly reproduce the input.
-    with torch.no_grad():
+    with torch.inference_mode():
         model.eval()
         preds = model(x).argmax(dim=-1)  # (B, N) int
         accuracy = (preds == x).float().mean().item()
@@ -201,68 +172,70 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
 
 def test_forward_shape(device: torch.device) -> None:
     """Smoke test: a freshly-constructed MergeDNA accepts (B, N) ints and emits (B, N, V) logits."""
+    batch_size, sequence_length = 8, 256
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)
-    x = torch.randint(0, 4, (2, 64), device=device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
     logits = model(x)
-    assert logits.shape == (2, 64, 4)
+    assert logits.shape == (batch_size, sequence_length, 4)
     assert torch.isfinite(logits).all()
 
 
-def test_compute_loss_finite(device: torch.device) -> None:
+def test_compute_loss_finite(device: torch.device, subtests) -> None:
     """All three pre-training-loss passes return a finite scalar and back-propagate.
 
     Every learnable parameter must receive finite gradient — including `merge_proj.*`, since the
     local encoder uses `LocalSoftSTE` which routes gradient through DTEM soft grouping. This
     pins the MergeDNA paper's "differentiable tokenizer" claim as a regression check.
     """
+    batch_size, sequence_length = 8, 256
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)
-    x = torch.randint(0, 4, (2, 64), device=device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
     loss = model.compute_loss(x)
     assert loss.ndim == 0
     assert torch.isfinite(loss).item()
     loss.backward()
     for name, p in model.named_parameters():
-        assert p.grad is not None, f"no grad for {name}"
-        assert torch.isfinite(p.grad).all(), f"non-finite grad for {name}"
-        assert p.grad.abs().sum() > 0, f"zero grad for {name}"
+        with subtests.test(param=name):
+            assert p.grad is not None
+            assert torch.isfinite(p.grad).all()
+            assert p.grad.abs().sum() > 0
 
 
 def test_mask_embedding_receives_grad(device: torch.device) -> None:
-    """Gap C1 regression: the learnable [MASK] vector must accumulate gradient via the AMTM pass."""
+    """Regression: the learnable [MASK] vector must accumulate gradient via the AMTM pass."""
+    batch_size, sequence_length = 8, 256
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)
-    x = torch.randint(0, 4, (2, 64), device=device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
     model.compute_loss(x).backward()
     assert model.mask_embedding.grad is not None
     assert model.mask_embedding.grad.norm().item() > 0, "mask_embedding never received gradient"
 
 
-# ---------- AMP autocast / torch.compile coverage (gap F) ----------
+# ---------- AMP autocast / torch.compile coverage ----------
 
 
 def test_compute_loss_amp_autocast(device: torch.device, autocast_dtypes, subtests) -> None:
     """The 3-pass loss runs cleanly under bf16 autocast (and fp16 on CUDA) and produces finite grads."""
+    batch_size, sequence_length = 8, 256
     d_model, num_heads = 32, 4
     model = _build_model(d_model, num_heads).to(device)
-    x = torch.randint(0, 4, (2, 64), device=device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
     for dtype in autocast_dtypes:
         with subtests.test(dtype=str(dtype)):
             torch.manual_seed(0)
             with torch.autocast(device_type=device.type, dtype=dtype):
                 loss = model.compute_loss(x)
             assert torch.isfinite(loss).item()
-            # `compute_loss` calls .backward via the user; here just check the computation graph
-            # produces a usable loss tensor under autocast.
             loss.backward()
-            for name, p in model.named_parameters():
-                # Same caveat as `test_compute_loss_finite`: hard mergers don't propagate
-                # gradient through `merge_proj`.
+        for name, p in model.named_parameters():
+            with subtests.test(dtype=str(dtype), param=name):
                 if p.grad is None:
                     continue
-                assert torch.isfinite(p.grad).all(), f"non-finite grad in {name} under {dtype}"
-                p.grad = None  # reset for the next subtest
+                assert torch.isfinite(p.grad).all()
+            p.grad = None  # reset for the next dtype
 
 
 def test_forward_compile_smoke(device: torch.device) -> None:
@@ -272,9 +245,10 @@ def test_forward_compile_smoke(device: torch.device) -> None:
     sampler scalar and the multinomial path in `_sample_amtm_mask` are real graph-breaks. We
     just want to confirm Dynamo doesn't crash and the compiled forward agrees with eager.
     """
+    batch_size, sequence_length = 4, 128
     d_model, num_heads = 16, 2
     model = _build_model(d_model, num_heads).to(device).eval()
-    x = torch.randint(0, 4, (1, 32), device=device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
     compiled = torch.compile(model, dynamic=False, backend="eager")
     torch.manual_seed(0)
     out_eager = model(x)

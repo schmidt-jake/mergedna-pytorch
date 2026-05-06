@@ -1,14 +1,44 @@
+"""Per-character tokenizer for nucleotide sequences."""
+
+from pathlib import Path
+
 import torch
 
 
 class Tokenizer:
-    def __init__(self, vocab: list[str]):
+    """Maps single-character symbols to integer ids.
+
+    Built for DNA — `Tokenizer.dna()` is the standard A/C/G/T → 0/1/2/3 map with ambiguity codes
+    (N, R, Y, …) silently dropped. The general constructor accepts any vocabulary; pass
+    `skip_unknown=False` to raise on out-of-vocab characters instead of dropping them.
+    """
+
+    def __init__(self, vocab: list[str], *, skip_unknown: bool = False) -> None:
         self.vocab = vocab
+        self._index = {ch: i for i, ch in enumerate(vocab)}
+        self.skip_unknown = skip_unknown
+
+    @classmethod
+    def dna(cls) -> "Tokenizer":
+        """Standard DNA tokenizer: A=0, C=1, G=2, T=3; ambiguity codes are dropped."""
+        return cls(vocab=["A", "C", "G", "T"], skip_unknown=True)
 
     def __call__(self, x: str) -> torch.Tensor:
-        out = torch.empty(len(x), dtype=torch.long)
-        for i, char in enumerate(x):
-            if char not in self.vocab:
-                raise ValueError(f"Character {char} is not in the vocabulary")
-            out[i] = self.vocab.index(char)
-        return out
+        if self.skip_unknown:
+            ids = [self._index[ch] for ch in x if ch in self._index]
+        else:
+            try:
+                ids = [self._index[ch] for ch in x]
+            except KeyError as e:
+                raise ValueError(f"character {e.args[0]!r} is not in vocabulary {self.vocab!r}") from e
+        return torch.tensor(ids, dtype=torch.long)
+
+    def from_file(self, path: Path | str) -> torch.Tensor:
+        """Tokenize a plain-text file's contents.
+
+        Reads the whole file, strips whitespace, and tokenizes. Suitable for the project's
+        `make test-data` artifact (a single contiguous run of bases) and any similar file with
+        no record headers.
+        """
+        text = "".join(Path(path).read_text().split())
+        return self(text)
