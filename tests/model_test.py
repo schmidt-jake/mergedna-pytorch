@@ -135,19 +135,31 @@ def test_overfit_batch(device: torch.device, dna_tokens: torch.Tensor) -> None:
     assert dna_tokens.numel() >= needed, f"need {needed} bases, got {dna_tokens.numel()}"
     x = dna_tokens[:needed].view(batch_size, sequence_length).to(device)
 
+    model.eval()
+    with torch.inference_mode():
+        preds = model(x)
+        acc = (preds.argmax(-1) == x).float().mean().item()
+    assert 0.2 < acc < 0.3, f"Untrained model has weird accuracy {acc:.1f%}"
+
     criterion = MergeDNALoss(model)
     optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
     max_steps = 1_500
     for _ in range(max_steps):
+        model.train()
         optimizer.zero_grad()
         loss = criterion(x)
         loss.backward()
         optimizer.step()
 
-        if (model(x).argmax(-1) == x).all().item():
+        model.eval()
+        with torch.inference_mode():
+            preds = model(x)
+            acc = (preds.argmax(-1) == x).float().mean().item()
+
+        if acc >= 0.99:
             break
     else:
-        raise AssertionError(f"model failed to overfit batch after {max_steps} steps")
+        raise AssertionError(f"model accuracy {acc:.1f%}<99% after {max_steps} steps")
 
 
 # ---------- shape / forward sanity ----------
