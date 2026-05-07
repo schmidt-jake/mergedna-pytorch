@@ -169,11 +169,16 @@ class TiedEmbeddingHead(torch.nn.Module):
     vocabulary space. Used as the default `head` argument to `MergeDNA` when callers don't
     supply a custom output Module — keeps the param count small for simple language models.
     For independent output parameters, pass `head=torch.nn.Linear(D, V)` instead.
+
+    The embedder is stored tuple-wrapped so it isn't registered as a child module here: the
+    same `nn.Embedding` is already a child of `MergeDNA`, and registering it twice would make
+    `model.apply(...)` (used by `init_weights`) visit it — and call its `reset_parameters` —
+    twice, consuming RNG twice and breaking seed-determinism of the init walk.
     """
 
     def __init__(self, embedder: torch.nn.Embedding) -> None:
         super().__init__()
-        self.embedder = embedder
+        self._embedder = (embedder,)  # tuple wrapper bypasses nn.Module's child-registration
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        return z @ self.embedder.weight.T
+        return z @ self._embedder[0].weight.T

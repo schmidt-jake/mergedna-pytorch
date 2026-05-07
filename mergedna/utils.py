@@ -25,3 +25,25 @@ class SinusoidalPE(torch.nn.Module):
         pe[:, 0::2] = angles.sin()
         pe[:, 1::2] = angles.cos()
         return pe
+
+
+def init_weights(module: torch.nn.Module) -> None:
+    """Initialize every parameter in `module`'s tree by calling `reset_parameters` post-order.
+
+    Convention: each module is responsible for its **own** parameters and any `torch.nn.*`
+    children whose default init it wants to override. PyTorch's built-in modules (`nn.Linear`,
+    `nn.Embedding`, etc.) already have `reset_parameters`; our custom modules expose one when
+    they have direct `nn.Parameter`s in their immediate scope or want to override a child's
+    default init (e.g. `MergeDNA` overrides `embedder.weight`'s default `N(0, 1)`).
+
+    The walk is post-order via `nn.Module.apply` — children's defaults run first, then a parent's
+    `reset_parameters` runs and can override them. Modules without `reset_parameters` are
+    skipped.
+    """
+
+    def _call(m: torch.nn.Module) -> None:
+        reset = getattr(m, "reset_parameters", None)
+        if callable(reset):
+            reset()
+
+    module.apply(_call)

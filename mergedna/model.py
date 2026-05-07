@@ -38,6 +38,11 @@ class MergeDNA(torch.nn.Module):
         `r_align`: rounds each local-encoder layer's reduction count down to a multiple of this
         value. Defaults to 1 (no alignment). Set to the local encoder's window size when its
         attention is block-local — `BlockLocalSelfAttention` requires `S % window_size == 0`.
+
+        After construction, call `mergedna.utils.init_weights(model)` to apply this module's
+        and every submodule's `reset_parameters` overrides (Xavier-style Q/K in MHSA, narrow
+        embedder init here, etc.). Without that call, parameters fall back to PyTorch's per-
+        module defaults, which is fine for many cases but skips the documented overrides.
         """
         super().__init__()
         self.embedder = embedder
@@ -49,9 +54,21 @@ class MergeDNA(torch.nn.Module):
         self.local_decoder = local_decoder
         self.r_align = r_align
         # Learnable [MASK] embedding for AMTM. Kept separate from the base vocabulary so the
-        # default tied head emits A/C/G/T logits only.
-        d_model = embedder.embedding_dim
-        self.mask_embedding = torch.nn.Parameter(torch.randn(d_model) / math.sqrt(d_model))
+        # default tied head emits A/C/G/T logits only. Allocated empty here; filled in
+        # `reset_parameters`, which is invoked by `mergedna.utils.init_weights`.
+        self.mask_embedding = torch.nn.Parameter(torch.empty(embedder.embedding_dim))
+
+    def reset_parameters(self) -> None:
+        """Initialize this module's own parameters and override `embedder.weight`'s default.
+
+        - `mask_embedding`: `N(0, 1/√D)`. Direct parameter of this module.
+        - `embedder.weight`: `N(0, 1/√D)` — overrides `nn.Embedding`'s `N(0, 1)` default,
+          which is too wide for transformer-scale features.
+        """
+        d_model = self.embedder.embedding_dim
+        std = 1.0 / math.sqrt(d_model)
+        torch.nn.init.normal_(self.mask_embedding, mean=0.0, std=std)
+        torch.nn.init.normal_(self.embedder.weight, mean=0.0, std=std)
 
     def _embed(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         # x: (B, N) int; mask: (B, N) bool with True = masked.

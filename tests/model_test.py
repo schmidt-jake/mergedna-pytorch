@@ -9,6 +9,7 @@ from mergedna.nn.transformer import (
     TransformerEncoder,
     TransformerEncoderLayer,
 )
+from mergedna.utils import init_weights
 
 
 def _grouping_dim(d_model: int) -> int:
@@ -21,7 +22,7 @@ def _grouping_dim(d_model: int) -> int:
 
 
 def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> MergeDNA:
-    return MergeDNA(
+    model = MergeDNA(
         embedder=torch.nn.Embedding(4, d_model),
         local_encoder=TransformerEncoder(
             TransformerEncoderLayer(
@@ -113,6 +114,8 @@ def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> Merg
         # Block-local attention requires per-layer L to stay a multiple of window_size.
         r_align=window_size,
     )
+    init_weights(model)
+    return model
 
 
 @pytest.mark.slow
