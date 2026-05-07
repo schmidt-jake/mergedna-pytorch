@@ -1,14 +1,13 @@
 [project]
-name = "prima-mente-homework"
-version = "0.1.0"
+dependencies = ["torch"]
 description = "PyTorch implementation of the MergeDNA model"
+name = "MergeDNA"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["torch"]
-
+version = "0.1.0"
 
 [dependency-groups]
-dev = ["pre-commit", "pytest>=9", "pytest-cov", "ruff", "ty"]
+dev = ["pre-commit", "pytest-cov", "pytest>=9", "ruff", "ty"]
 
 [build-system]
 build-backend = "uv_build"
@@ -18,8 +17,8 @@ requires = ["uv_build"]
 package = true
 
 [tool.uv.build-backend]
-module-root = ""
 module-name = "mergedna"
+module-root = ""
 
 [tool.ruff]
 fix = true
@@ -28,35 +27,9 @@ src = ["clover_homework", "scripts", "tests"]
 target-version = "py313"
 
 [tool.ruff.lint]
-ignore = [
-    "D100",
-    "D101",
-    "D102",
-    "D103",
-    "D104",
-    "D107",
-    "F722",
-    "N803",
-    "N806",
-    "N812",
-    "S311",
-]
-per-file-ignores = { "tests/**/*_test.py" = ["S101", "D102"] }
-select = [
-    "BLE",
-    "C90",
-    "D",
-    "E",
-    "F",
-    "I",
-    "N",
-    "NPY",
-    "PD",
-    "PGH",
-    "S",
-    "UP",
-    "W",
-]
+ignore = ["D100", "D101", "D102", "D103", "D104", "D107", "F722", "N803", "N806", "N812", "S311"]
+per-file-ignores = { "tests/**/*_test.py" = ["D102", "S101"] }
+select = ["BLE", "C90", "D", "E", "F", "I", "N", "NPY", "PD", "PGH", "S", "UP", "W"]
 unfixable = ["F401"]
 
 [tool.ruff.lint.pydocstyle]
@@ -67,11 +40,9 @@ addopts = "-s --tb=long --strict-markers --strict-config -m 'not slow' --cov --c
 log_cli = true
 log_cli_format = "%(asctime)s %(processName)s %(levelname)s %(name)s %(pathname)s:%(lineno)d %(message)s"
 log_cli_level = "DEBUG"
+markers = ["slow: tests that take more than a few seconds (run with `pytest -m slow` to include)"]
 testpaths = ["tests"]
-markers = [
-    "slow: tests that take more than a few seconds (run with `pytest -m slow` to include)",
-]
 
 [tool.coverage.run]
-source = ["mergedna"]
 branch = true
+source = ["mergedna"]
