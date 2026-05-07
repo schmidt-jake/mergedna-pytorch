@@ -17,14 +17,18 @@ class SinusoidalPE(torch.nn.Module):
         seq_len = x.size(-2)
         d_model = x.size(-1)
         device, dtype = x.device, x.dtype
-        pos = torch.arange(seq_len, device=device, dtype=dtype).unsqueeze(-1)  # (S, 1)
-        i_half = torch.arange(d_model // 2, device=device, dtype=dtype)  # (D/2,)
+        # Compute positions, frequencies, and angles in fp32 even when the caller is bf16/fp16:
+        # bf16 has only 7 mantissa bits, so `arange(seq_len, dtype=bf16)` collides at positions
+        # ≥ 256 and `pos * inv_freq` underflows for high-frequency channels at long N (paper
+        # uses N=4096). Cast to caller dtype only at the end.
+        pos = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(-1)  # (S, 1)
+        i_half = torch.arange(d_model // 2, device=device, dtype=torch.float32)  # (D/2,)
         inv_freq = 10_000.0 ** (-2.0 * i_half / d_model)  # (D/2,)
         angles = pos * inv_freq  # (S, D/2)
         # Interleave sin/cos along the last dim: (S, D/2, 2) → (S, D). Avoids the strided
         # slice-assigns into an uninitialized buffer that the previous `torch.empty + pe[:, 0::2]=`
         # path used (graph-break hazard under torch.compile).
-        return torch.stack([angles.sin(), angles.cos()], dim=-1).flatten(-2)
+        return torch.stack([angles.sin(), angles.cos()], dim=-1).flatten(-2).to(dtype)
 
 
 def init_weights(module: torch.nn.Module) -> None:

@@ -178,35 +178,33 @@ class MergeDNA(torch.nn.Module):
         # Local source matrix is data-only (registers are added after the local encoder); the
         # latent source matrix carries the register prefix as identity (extended block-diagonally
         # by `TransformerEncoderLayer` via `num_protected_prefix`).
-        # Compose per-layer source matrices into a single cumulative S for each module so the
-        # decoders can run at fixed length and unmerge once at their boundary, mirroring the
-        # paper's `Ẑ_N = Sᵀ Ẑ_L` formulation (MergeDNA https://arxiv.org/pdf/2511.14806 §3).
+        # Per the paper's skeleton (MergeDNA https://arxiv.org/pdf/2511.14806 §3): each decoder
+        # block unmerges *first* (Ẑ_N = Sᵀ Ẑ_L), then runs its layers at the unmerged length.
+        # `TransformerDecoder.forward` handles the unmerge internally; here we compute the
+        # post-unmerge counts so proportional attention is calibrated at the right length.
         # All-None lists mean the corresponding encoder didn't merge; the decoder runs as a
-        # plain transformer.
+        # plain transformer at fixed length.
         S_latent = merge_ops.compose(latent_sms) if latent_sms[0] is not None else None
         S_local = merge_ops.compose(local_sms) if local_sms[0] is not None else None
-        # counts at L = how many original N-positions each L-token represents (data-only).
         counts_at_L = S_local.float().sum(dim=-1).to(z.dtype) if S_local is not None else None
-        # counts at (R + K) = cumulative back to N: combine S_latent (R+K←R+L) with counts_at_L
-        # via the register-extended count vector. Registers contribute 1 each — log(1) = 0 leaves
-        # proportional attention unbiased on register positions.
-        if S_latent is not None and counts_at_L is not None:
-            counts_at_L_full = self._prepend_register_counts(counts_at_L)  # (*B, R + L)
-            counts_at_K = (S_latent.float() @ counts_at_L_full.unsqueeze(-1)).squeeze(-1).to(z.dtype)
-        elif S_latent is not None:
-            counts_at_K = S_latent.float().sum(dim=-1).to(z.dtype)
-        else:
-            counts_at_K = None
-        z = self.latent_decoder(z, source_matrix=S_latent, counts=counts_at_K)  # (*B, R + L, D)
+        # Post-unmerge of the latent decoder is at length R+L. Each L-position represents
+        # `counts_at_L[l]` original N-positions (carrying through the local-encoder merge);
+        # registers contribute count=1 each → log(1)=0 leaves their attention bias unbiased.
+        counts_at_L_full = self._prepend_register_counts(counts_at_L) if counts_at_L is not None else None
+        z = self.latent_decoder(z, source_matrix=S_latent, counts=counts_at_L_full)  # (*B, R + L, D)
         z = self._strip_registers(z)  # (*B, L, D)
-        z = self.local_decoder(z, source_matrix=S_local, counts=counts_at_L)  # (*B, N, D)
+        # Post-unmerge of the local decoder is at base resolution N. Each N-position is a
+        # duplicate of its parent L-token but conceptually a singleton at base — pass
+        # `counts=None` so the layers run with no proportional-attention bias (every position
+        # weighted equally, which matches "the local decoder reconstructs base-level details").
+        z = self.local_decoder(z, source_matrix=S_local, counts=None)  # (*B, N, D)
         # Default `head=None` ties to the embedder weight (no extra params, no submodule
         # registration). User-supplied head is a Module and gets called normally.
         if self.head is None:
             # Tied output: F.linear is the canonical form (avoids an explicit transpose op,
             # pattern-matches Inductor / cuBLAS templates for fused matmul under torch.compile).
             return F.linear(z, self.embedder.weight)  # (*B, N, V)
-        return self.head(z)  # (*B, N, V)  # (B, N, V)
+        return self.head(z)  # (*B, N, V)
 
     def forward(
         self,

@@ -232,9 +232,10 @@ def main() -> None:
         user_targets = [str(getattr(u.target, "_overloadpacket", u.target)) for u in users]
         print(f"    {n.name:25s}  args={n.args}  users={user_targets}")
 
-    # 6c) `merge.unmerge` is `argmax(dim=-2) → unsqueeze → expand → gather`. Each
-    #     local-decoder layer's unmerge happens once at module exit (via TransformerDecoder),
-    #     so we expect exactly 1 such pattern in this trace (S_latent is None ⇒ no latent unmerge).
+    # 6c) `merge.unmerge` is `argmax(dim=-2) → unsqueeze → expand → gather`. The local-decoder's
+    #     unmerge happens once at module entry (via TransformerDecoder, paper-faithful: layers
+    #     run at the unmerged length N), so we expect exactly 1 such pattern in this trace
+    #     (S_latent is None ⇒ no latent unmerge).
     print("\n--- candidate unmerge patterns (argmax(dim=-2) feeding gather via expand) ---")
     argmax_nodes = [
         n
@@ -250,7 +251,8 @@ def main() -> None:
         print(f"    {n.name:25s}  users={[u.name for u in n.users]}")
 
     # 7) Tied-head dump: build a Graph holding just the last 13 nodes and tabulate it.
-    #    Should bottom out at F.linear(z, embedder.weight) -> local_decoder unmerge.
+    #    Should bottom out at F.linear(z, embedder.weight) — the head is now post-decoder layers
+    #    (which themselves followed an entry-time unmerge in the local_decoder).
     print("\n--- last 13 nodes (writes the logits) ---")
     out_node = next(n for n in nodes if n.op == "output")
     tail = fx.Graph()

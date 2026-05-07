@@ -5,9 +5,10 @@ should be merged to produce L merged tokens. Only merge-eligible tokens should b
 algorithms (no CLS or register tokens).
 
 Includes:
-- soft bipartite (ToMe)
+- bipartite soft matching (ToMe)
+- per-window bipartite soft matching (MergeDNA local-encoder primitive, paper-faithful)
 - all-to-all top-k
-- local top-k (MergeDNA)
+- local top-k (windowed top-r over all i>j pairs; not BSM)
 """
 
 from collections.abc import Callable, Sequence
@@ -238,6 +239,76 @@ def _topk_merge_source_matrix_from_pairs(
     survives = parent == idx
     n_to_l = (survives.long().cumsum(dim=-1) - 1).gather(-1, parent)
     return _one_hot_source_matrix(n_to_l, L=S - r)
+
+
+class LocalBipartite:
+    """Per-window Bipartite Soft Matching merger (MergeDNA's paper-faithful local primitive).
+
+    Reshapes the sequence into non-overlapping windows of size `window_size`, then runs ToMe BSM
+    inside each window with an alternating A=even/B=odd partition. Within a window, each A-token
+    picks its best B-token by `metric`; the top-`per_window_r` A→B pairs (where `per_window_r =
+    r // num_windows`) merge. Trailing tokens in a partial last window pass through as singletons.
+
+    This matches MergeDNA's spec (https://arxiv.org/pdf/2511.14806 §3, "Bipartite soft matching
+    restricted to the window") and is the discretized counterpart to `LocalSoftSTE`'s soft
+    grouping (which uses the same per-window alternating partition).
+
+    Output length is `num_windows * (W - per_window_r) + tail`, where `tail = S - num_windows*W`
+    is the unmerged trailing remainder.
+    """
+
+    def __init__(
+        self,
+        window_size: int,
+        metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = torch.nn.CosineSimilarity(dim=-1),
+    ) -> None:
+        self.window_size = window_size
+        self.metric = metric
+
+    def __call__(self, x: torch.Tensor, *, r: int) -> torch.Tensor:
+        # x: (..., S, D). r is the global per-call reduction; per-window allotment is
+        # `r // num_windows` (same convention as LocalSoftSTE's STE backward).
+        *B, S, D = x.shape
+        W = self.window_size
+        num_windows = S // W
+        if num_windows == 0:
+            raise ValueError(f"sequence length S={S} must be ≥ window_size={W}")
+        head = num_windows * W
+        tail = S - head
+
+        x_main = x[..., :head, :].reshape(*B, num_windows, W, D)
+        a = x_main[..., 0::2, :]  # (*B, num_windows, Wa, D); within-window even positions
+        b = x_main[..., 1::2, :]  # (*B, num_windows, Wb, D); within-window odd positions
+        Wa, Wb = a.size(-2), b.size(-2)
+        scores = self.metric(a.unsqueeze(-2), b.unsqueeze(-3))  # (*B, num_windows, Wa, Wb)
+        score_per_a, a_to_b = scores.max(dim=-1)  # (*B, num_windows, Wa) each
+
+        per_window_r = max(0, min(Wa, r // num_windows))
+        if per_window_r >= Wa:
+            L_w = Wb  # every A-token merges into best B
+            a_slots = a_to_b
+        else:
+            _, top_a = score_per_a.topk(per_window_r, dim=-1)  # (*B, num_windows, per_window_r)
+            merge_mask = torch.zeros(*B, num_windows, Wa, dtype=torch.bool, device=x.device)
+            merge_mask.scatter_(-1, top_a, True)
+            non_merge_rank = (~merge_mask).long().cumsum(dim=-1) - 1
+            a_slots = torch.where(merge_mask, a_to_b, Wb + non_merge_rank)
+            L_w = Wb + (Wa - per_window_r)
+
+        n_to_l_w = a_slots.new_empty(*B, num_windows, W)
+        n_to_l_w[..., 0::2] = a_slots
+        n_to_l_w[..., 1::2] = torch.arange(Wb, device=x.device).expand(*B, num_windows, Wb)
+        # Offset per-window indices into a global indexing space so windows occupy disjoint
+        # output ranges [k*L_w, (k+1)*L_w).
+        window_offsets = torch.arange(num_windows, device=x.device, dtype=n_to_l_w.dtype).unsqueeze(-1) * L_w
+        n_to_l_main = (n_to_l_w + window_offsets).reshape(*B, head)
+
+        L_main = num_windows * L_w
+        if tail > 0:
+            tail_idx = torch.arange(L_main, L_main + tail, device=x.device, dtype=n_to_l_main.dtype).expand(*B, tail)
+            n_to_l = torch.cat([n_to_l_main, tail_idx], dim=-1)
+            return _one_hot_source_matrix(n_to_l, L=L_main + tail)
+        return _one_hot_source_matrix(n_to_l_main, L=L_main)
 
 
 class AllToAll:

@@ -36,6 +36,13 @@ _MERGER_PARAMS = [
         ("LocalAllToAll", lambda: M.LocalAllToAll(window_size=4), {"r": 4}, lambda S: S - 4),
         id="local_a2a_w4_r4",
     ),
+    # `LocalBipartite` uses per-window-r semantics: total reduction is `per_window_r * num_windows`
+    # where `per_window_r = r // num_windows`. The TestMergers fixtures use S=16 with W=4, so
+    # num_windows=4 and r=4 → per_window_r=1, total reduction=4, expected_L=12.
+    pytest.param(
+        ("LocalBipartite", lambda: M.LocalBipartite(window_size=4), {"r": 4}, lambda S: S - 4),
+        id="local_bipartite_w4_r4",
+    ),
 ]
 
 
@@ -485,3 +492,53 @@ class TestLocalAllToAll:
                 cols = sm[b, li].nonzero().flatten()
                 windows = (cols // W).unique()
                 assert windows.numel() == 1, f"group {li} spans windows {windows.tolist()}"
+
+
+class TestLocalBipartite:
+    def test_only_within_window_merges(self, device):
+        W, S = 4, 16  # 4 windows of size 4
+        x = torch.randn(2, S, 4, device=device)
+        sm = M.LocalBipartite(window_size=W)(x, r=4)  # per_window_r = 1
+        for b in range(2):
+            for li in range(sm.size(-2)):
+                cols = sm[b, li].nonzero().flatten()
+                windows = (cols // W).unique()
+                assert windows.numel() == 1, f"group {li} spans windows {windows.tolist()}"
+
+    def test_alternating_partition_within_window(self, device):
+        # BSM partitions each window into A=even, B=odd. Each merged group should pair an
+        # A-token (even within-window index) with a B-token (odd within-window index).
+        W, S = 4, 16
+        x = torch.randn(1, S, 4, device=device)
+        sm = M.LocalBipartite(window_size=W)(x, r=4)  # per_window_r = 1; 1 merged group per window
+        merged_rows = (sm.sum(dim=-1) > 1).squeeze(0).nonzero().flatten()  # rows that absorbed > 1
+        # Each merged group has one A (even within-window) and one B (odd within-window) token.
+        for li in merged_rows.tolist():
+            cols = sm[0, li].nonzero().flatten()
+            within_window = cols % W
+            parities = (within_window % 2).unique()
+            assert parities.numel() == 2, f"group {li} cols {cols.tolist()} not bipartite (parities {parities.tolist()})"
+
+    def test_per_window_r_distribution(self, device):
+        # r is interpreted globally; per-window allotment is r // num_windows. Total reduction
+        # is per_window_r * num_windows (≤ r).
+        W = 4
+        x = torch.randn(1, 16, 4, device=device)  # num_windows = 4
+        # r=8 → per_window_r = 2 → total reduction = 8.
+        sm = M.LocalBipartite(window_size=W)(x, r=8)
+        assert sm.shape == (1, 16 - 8, 16)
+        # r=10 → per_window_r = 2 (10 // 4) → total reduction = 8 (the remainder is lost,
+        # matching `LocalSoftSTE`'s STE-backward per-window distribution exactly).
+        sm = M.LocalBipartite(window_size=W)(x, r=10)
+        assert sm.shape == (1, 16 - 8, 16)
+
+    def test_partial_trailing_window_singletons(self, device):
+        # S=18, W=4 → 4 full windows + 2 trailing tokens that pass through unchanged.
+        W = 4
+        x = torch.randn(1, 18, 4, device=device)
+        sm = M.LocalBipartite(window_size=W)(x, r=4)  # per_window_r = 1; total reduction = 4
+        assert sm.shape == (1, 14, 18)
+        # Trailing tokens (positions 16, 17) should each be their own singleton group at the tail.
+        # With L_main = 12, tail tokens occupy rows 12 and 13.
+        assert sm[0, 12, 16].item()
+        assert sm[0, 13, 17].item()

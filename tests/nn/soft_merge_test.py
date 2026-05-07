@@ -113,20 +113,23 @@ class TestSoftBipartiteSTE:
 # ---------- LocalSoftSTE: windowed analogue ----------
 
 
-from mergedna.nn.merge import LocalAllToAll  # noqa: E402  (test-local import for parity check)
+from mergedna.nn.merge import LocalBipartite  # noqa: E402  (test-local import for parity check)
 from mergedna.nn.soft_merge import LocalSoftSTE  # noqa: E402
 
 
 class TestLocalSoftSTE:
-    def test_forward_matches_local_all_to_all(self, device):
-        # Same RNG seed → same windowed top-r merger → STE float numerically equal to bool source.
+    def test_forward_matches_local_bipartite(self, device):
+        # Same RNG seed → same per-window BSM merger → STE float numerically equal to bool source.
+        # Forward must use BSM (alternating A=even/B=odd partition) so it matches the STE
+        # backward's per-window soft grouping; using a non-BSM merger here would misattribute
+        # gradient through `merge_proj`.
         torch.manual_seed(0)
         x = torch.randn(2, 16, 4, device=device)
         soft = LocalSoftSTE(window_size=4)
         torch.manual_seed(0)
         hard_sm_soft = soft(x, r=4).bool()
         torch.manual_seed(0)
-        hard_sm = LocalAllToAll(window_size=4)(x, r=4)
+        hard_sm = LocalBipartite(window_size=4)(x, r=4)
         torch.testing.assert_close(hard_sm_soft, hard_sm)
 
     def test_gradient_flows_through_x(self, device):
@@ -140,9 +143,16 @@ class TestLocalSoftSTE:
 
     @pytest.mark.parametrize("r", [1, 4, 7])
     def test_output_length_matches_hard(self, device, r):
+        # Per-window-r semantics (paper-faithful BSM-per-window): each of `num_windows`
+        # windows loses `per_window_r = r // num_windows` tokens, so total reduction
+        # is `per_window_r * num_windows` (≤ r). r=1 with num_windows=4 → no reduction;
+        # r=7 with num_windows=4 → per_window_r=1 → reduction of 4.
         x = torch.randn(2, 16, 4, device=device)
         sm = LocalSoftSTE(window_size=4)(x, r=r)
-        assert sm.shape == (2, 16 - r, 16)
+        num_windows = 16 // 4
+        per_window_r = r // num_windows
+        expected_L = 16 - per_window_r * num_windows
+        assert sm.shape == (2, expected_L, 16)
 
     def test_partial_window_handled(self, device):
         # S = 18, W = 4 → 4 full windows + 2 trailing tokens; trailing get no soft gradient but

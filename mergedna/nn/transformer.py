@@ -74,9 +74,9 @@ class TransformerDecoderLayer(torch.nn.Module):
         """A standard transformer decoder layer that runs at fixed length.
 
         Unmerging from the encoder's source matrix happens once in the encapsulating
-        `TransformerDecoder` after all layers, so decoder depth is now decoupled from
-        encoder depth (paper's `Ẑ_N = Sᵀ Ẑ_L` formulation; MergeDNA
-        https://arxiv.org/pdf/2511.14806 §3).
+        `TransformerDecoder` *before* all layers, so layers refine the unmerged sequence at
+        base resolution (paper's `Ẑ_N = Sᵀ Ẑ_L` then `X̂ = E_ζ(Ẑ_N)`; MergeDNA
+        https://arxiv.org/pdf/2511.14806 §3). Decoder depth is decoupled from encoder depth.
 
         NOTE: the attention and MLP modules must perform their own layer normalization.
         """
@@ -173,30 +173,37 @@ class TransformerDecoder(torch.nn.Module):
         counts: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        """Run all decoder layers at fixed length, then unmerge once with `source_matrix`.
+        """Unmerge once with `source_matrix`, then run all decoder layers at the post-unmerge length.
+
+        Per MergeDNA (https://arxiv.org/pdf/2511.14806 §3 skeleton diagram, "Latent Decoder →
+        Ẑ_L → Unmerge: Ẑ_N = Sᵀ Ẑ_L → Local Decoder"), the unmerge operator runs *before* the
+        decoder's local-attention blocks so they refine base-level details at the unmerged
+        length, not at the compressed length.
 
         `source_matrix` has shape `(*B, L_out, L_in)` where `L_in == x.shape[-2]` and `L_out` is
-        the post-unmerge length. When `None`, the decoder runs as a plain transformer at fixed
-        length (no unmerge). Decoder depth is independent of how many encoder layers contributed
-        to `source_matrix` — see MergeDNA (https://arxiv.org/pdf/2511.14806 §3).
+        the post-unmerge length the layers operate at. When `None`, the decoder runs as a plain
+        transformer at fixed length (no unmerge). Decoder depth is independent of how many
+        encoder layers contributed to `source_matrix`.
 
-        `counts` overrides the proportional-attention size vector. When omitted, falls back to
-        `source_matrix.sum(-1)`. Caller passes `counts` explicitly when the cumulative size is
-        determined by upstream modules (e.g. the latent decoder, where each K-token represents
-        many original N-positions, not just `S_latent.sum(-1)` L-tokens).
+        `counts` is the per-position effective size vector at length `L_out` (post-unmerge).
+        Caller responsibility: under the paper's interpretation, `counts` post-unmerge is the
+        *parent's* cumulative count for each child position when proportional attention should
+        treat duplicates as still-grouped, or `None` when the layers operate at base resolution
+        (each post-unmerge position is a singleton, log(1)=0, no bias). When `None`, no
+        proportional-attention bias is applied.
 
         We build `attn_mask = log(counts)` once and pass through `attn_kwargs`; SDPA adds it
         pre-softmax (ToMe proportional attention).
         """
-        if counts is None and source_matrix is not None:
-            counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L_in)
+        # Unmerge first — layers operate at the post-unmerge length L_out per the paper's
+        # skeleton (the unmerge is `Ẑ_N = Sᵀ Ẑ_L`, applied before E_ζ's local-attn blocks).
+        x = merge.unmerge(x, source_matrix)
         if counts is not None:
-            # Broadcast over (head, query) axes; L_in is the kv-length seen by self-attention here.
+            # Broadcast over (head, query) axes; counts is at the post-unmerge kv-length.
             attn_mask = counts[..., None, None, :].log().to(x.dtype)
             attn_kwargs = {**attn_kwargs, "counts": counts, "attn_mask": attn_mask}
         for layer in self.layers:
             x = layer(x, **attn_kwargs)
-        x = merge.unmerge(x, source_matrix)
         if self.norm is not None:
             x = self.norm(x)
         return x
