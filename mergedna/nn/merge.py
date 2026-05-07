@@ -10,10 +10,15 @@ Includes:
 - local top-k (MergeDNA)
 """
 
-import math
 from collections.abc import Callable, Sequence
 
 import torch
+
+# Path-compression unroll bound for `_topk_merge_source_matrix_from_pairs`. Iterating a fixed
+# number of times (idempotent past the actual fixpoint) keeps `torch.compile` from re-guarding
+# on every distinct sequence length S. 30 covers S up to 2**30 = ~1B — well past anything a
+# token-merging sequence will hit in practice.
+_PATH_COMPRESSION_STEPS = 30
 
 
 def merge(
@@ -47,7 +52,9 @@ def merge(
         num = S @ weighted  # (*B, L, D)
         if reduce == "weighted_sum":
             return num
-        den = (S @ sizes.unsqueeze(-1)).clamp_min(1e-9)  # (*B, L, 1)
+        # `torch.finfo(x.dtype).tiny` is dtype-aware: under fp16 autocast the legacy 1e-9
+        # constant rounded to 0 (below fp16's 6e-5 smallest normal), making the clamp a no-op.
+        den = (S @ sizes.unsqueeze(-1)).clamp_min(torch.finfo(x.dtype).tiny)  # (*B, L, 1)
         return num / den
     # `source_matrix` is bool (*B, L, N); each column has one True at row l, which is the destination.
     index = source_matrix.int().argmax(dim=-2)  # (*B, N)
@@ -102,7 +109,7 @@ def project_mask(mask: torch.Tensor, source_matrix: torch.Tensor | None) -> torc
 
 def _one_hot_source_matrix(assignment: torch.Tensor, L: int) -> torch.Tensor:
     """Convert (*B, N) per-token assignments in [0, L) into a (*B, L, N) boolean source matrix."""
-    return torch.nn.functional.one_hot(assignment, num_classes=L).transpose(-1, -2).bool()
+    return torch.nn.functional.one_hot(assignment, num_classes=L).mT.bool()
 
 
 class Bipartite:
@@ -198,8 +205,11 @@ def _topk_merge_source_matrix_from_pairs(
     idx = torch.arange(S, device=scores.device)
     parent = idx.expand(*B, S).clone()
     parent.scatter_(-1, top_n, top_absorber)
-    # Path-compress; parents always point strictly lower so ⌈log2 S⌉ doubling steps suffice.
-    for _ in range(int(math.ceil(math.log2(max(S, 2)))) + 1):
+    # Path-compress via doubling. Parents always point strictly lower, so ⌈log2 S⌉ steps
+    # suffice; we unroll to a fixed `_PATH_COMPRESSION_STEPS` because the gather is idempotent
+    # past the actual fixpoint, which keeps the loop count from being a function of S (and thus
+    # avoids `torch.compile` recompiling per shape under variable-rate compression).
+    for _ in range(_PATH_COMPRESSION_STEPS):
         parent = parent.gather(-1, parent)
     # Dense relabel: survivors take sequential l in original order, mergers inherit their root's l.
     survives = parent == idx

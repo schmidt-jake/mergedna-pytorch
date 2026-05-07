@@ -260,3 +260,25 @@ def test_forward_compile_smoke(device: torch.device) -> None:
     torch.manual_seed(0)
     out_compiled = compiled(x)
     torch.testing.assert_close(out_eager, out_compiled)
+
+
+def test_topk_merger_compile_dynamic(device: torch.device) -> None:
+    """`torch.compile(..., dynamic=True)` smoke check for the topk merger's path-compression loop.
+
+    Two inputs of different S must compile through the same artifact under `dynamic=True`.
+    Pre-fix, the path-compression `for _ in range(ceil(log2(S))+1)` forced a recompile per S;
+    the fixed-step unroll (`_PATH_COMPRESSION_STEPS`) lets one compiled artifact cover both.
+
+    Scoped to the merger because the rest of the model has independent data-dependent guards
+    (Dropout etc.) that don't relate to the §1 audit fix.
+    """
+    from mergedna.nn.merge import LocalAllToAll
+
+    merger = LocalAllToAll(window_size=8)
+    compiled = torch.compile(merger, dynamic=True, backend="eager")
+    x1 = torch.randn(2, 64, 16, device=device)
+    x2 = torch.randn(2, 96, 16, device=device)
+    sm1 = compiled(x1, r=8)
+    sm2 = compiled(x2, r=8)
+    assert sm1.shape == (2, 64 - 8, 64)
+    assert sm2.shape == (2, 96 - 8, 96)
