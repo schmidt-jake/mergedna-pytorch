@@ -14,3 +14,11 @@ papers/*.pdf
 
 # Downloaded test fixtures (regenerable via `make test-data`).
 tests/data/
+
+# Coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+coverage.json
+coverage.lcov
