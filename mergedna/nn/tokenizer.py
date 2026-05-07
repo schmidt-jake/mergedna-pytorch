@@ -1,6 +1,7 @@
 """Per-character tokenizer for nucleotide sequences."""
 
 from pathlib import Path
+from typing import Self
 
 import torch
 
@@ -22,7 +23,7 @@ class Tokenizer:
         self.upper = upper
 
     @classmethod
-    def dna(cls) -> "Tokenizer":
+    def dna(cls) -> Self:
         """Standard DNA tokenizer: A=0, C=1, G=2, T=3.
 
         Upper-cases input so `a/c/g/t` are folded onto `A/C/G/T`; ambiguity codes (and any other
