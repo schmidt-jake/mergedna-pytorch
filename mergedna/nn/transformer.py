@@ -33,6 +33,7 @@ class TransformerEncoderLayer(torch.nn.Module):
         *,
         merge_tokens: bool = True,
         merger_r: int | None = None,
+        num_protected_prefix: int = 0,
         **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # x: (*B, S, D)
@@ -50,7 +51,19 @@ class TransformerEncoderLayer(torch.nn.Module):
             source_matrix = None
         else:
             merger_kwargs = {"r": merger_r} if merger_r is not None else {}
-            source_matrix = self.token_merger(self.merge_proj(x), **merger_kwargs)  # (*B, L, S)
+            # `num_protected_prefix > 0` carries non-mergeable prefix tokens (e.g. MergeDNA's
+            # register tokens) — the merger only sees the data slice and we extend its source
+            # matrix block-diagonally so prefix tokens pass through untouched. `merge.merge` then
+            # uses the full source matrix and full sizes (registers always have count 1, so the
+            # identity rows leave them unchanged).
+            if num_protected_prefix > 0:
+                proj = self.merge_proj(x[..., num_protected_prefix:, :])  # (*B, S - P, d')
+                source_matrix_data = self.token_merger(proj, **merger_kwargs)  # (*B, L - P, S - P)
+                source_matrix = merge.with_identity_prefix(
+                    source_matrix_data, num_prefix=num_protected_prefix
+                )  # (*B, L, S)
+            else:
+                source_matrix = self.token_merger(self.merge_proj(x), **merger_kwargs)  # (*B, L, S)
             x = merge.merge(x, source_matrix, sizes=sizes, reduce="weighted_mean")  # (*B, L, D)
         x = x + self.mlp(x)
         return x, source_matrix
@@ -90,6 +103,7 @@ class TransformerEncoder(torch.nn.Module):
         counts: torch.Tensor | None = None,
         merge_tokens: bool = True,
         r_schedule: list[int] | None = None,
+        num_protected_prefix: int = 0,
         **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, list[torch.Tensor | None], torch.Tensor]:
         """Run the encoder; thread `counts` through every layer's attention and merge.
@@ -110,6 +124,11 @@ class TransformerEncoder(torch.nn.Module):
         `r_schedule` is an optional per-layer list of merge-reduction counts; when set, layer
         `l` calls its merger with `r=r_schedule[l]`. Mergers without an `r=` kwarg are
         unaffected. Length must equal the number of layers.
+
+        `num_protected_prefix` carries through to each layer so the first `num_protected_prefix`
+        positions of `x` are exempt from merging (they pass through every layer unchanged with
+        their source-matrix rows being identity). Used by `MergeDNA` to protect register tokens
+        from the latent encoder's AMTM merge step.
         """
         *B, S, _ = x.shape
         if counts is None:
@@ -127,6 +146,7 @@ class TransformerEncoder(torch.nn.Module):
                 attn_mask=attn_mask,
                 merge_tokens=merge_tokens,
                 merger_r=merger_r,
+                num_protected_prefix=num_protected_prefix,
                 **attn_kwargs,
             )
             source_matrices.append(source_matrix)

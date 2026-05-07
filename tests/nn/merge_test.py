@@ -285,6 +285,56 @@ class TestProjectMask:
         assert out is mask
 
 
+# ---------- with_identity_prefix() ----------
+
+
+class TestWithIdentityPrefix:
+    """Block-diagonal embedding used to protect register tokens from a merge step."""
+
+    def test_zero_prefix_is_identity_op(self, device) -> None:
+        sm = _hand_source([[0, 1], [2, 3]], N=4, device=device)
+        out = M.with_identity_prefix(sm, num_prefix=0)
+        assert out is sm
+
+    @pytest.mark.parametrize("batch", [(), (3,), (2, 4)])
+    def test_block_structure(self, device, batch) -> None:
+        L, N, R = 3, 6, 2
+        sm = _hand_source([[0, 1], [2, 3], [4, 5]], N=N, batch=batch, device=device)
+        out = M.with_identity_prefix(sm, num_prefix=R)
+        # Expected: identity on top-left, sm on bottom-right, zeros elsewhere.
+        assert out.shape == (*batch, R + L, R + N)
+        assert out.dtype == torch.bool
+        eye = torch.eye(R, dtype=torch.bool, device=device).expand(*batch, R, R)
+        assert torch.equal(out[..., :R, :R], eye)
+        assert torch.equal(out[..., R:, R:], sm)
+        assert not out[..., :R, R:].any()
+        assert not out[..., R:, :R].any()
+
+    def test_preserves_float_dtype_for_ste_proxies(self, device) -> None:
+        """STE proxies are float — the helper must not silently bool-cast and lose gradient."""
+        sm_float = torch.rand(2, 4, 8, device=device)
+        out = M.with_identity_prefix(sm_float, num_prefix=2)
+        assert out.dtype == sm_float.dtype
+        torch.testing.assert_close(out[..., 2:, 2:], sm_float)
+
+    def test_compose_chain_stays_block_diagonal(self, device) -> None:
+        """`compose` of register-protected layers stays block-diagonal end-to-end.
+
+        I.e. composition through a chain of register-protected merges leaves register positions
+        identity-mapped from input to output.
+        """
+        # Two layers: 6→4 then 4→3.
+        s1 = _hand_source([[0, 1], [2], [3], [4, 5]], N=6, device=device)  # (4, 6)
+        s2 = _hand_source([[0, 1], [2], [3]], N=4, device=device)  # (3, 4)
+        R = 2
+        out = M.compose([M.with_identity_prefix(s1, num_prefix=R), M.with_identity_prefix(s2, num_prefix=R)])
+        assert out.shape == (R + 3, R + 6)
+        eye = torch.eye(R, dtype=torch.bool, device=device)
+        assert torch.equal(out[..., :R, :R], eye)
+        assert not out[..., :R, R:].any()
+        assert not out[..., R:, :R].any()
+
+
 # ---------- merger classes (Bipartite / AllToAll / LocalAllToAll) ----------
 
 

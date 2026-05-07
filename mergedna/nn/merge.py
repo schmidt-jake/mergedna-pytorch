@@ -107,6 +107,29 @@ def project_mask(mask: torch.Tensor, source_matrix: torch.Tensor | None) -> torc
     return mask.gather(dim=-1, index=index)
 
 
+def with_identity_prefix(source_matrix: torch.Tensor, *, num_prefix: int) -> torch.Tensor:
+    """Embed `source_matrix` in a `(*B, num_prefix + L, num_prefix + N)` block-diagonal matrix.
+
+    The top-left `num_prefix × num_prefix` block is the identity (each prefix position maps to
+    itself); the bottom-right block is `source_matrix`; the off-diagonal blocks are zero. This is
+    the natural source-matrix extension when a sequence carries a non-mergeable prefix
+    (e.g. register tokens) — the prefix tokens pass through every merge step unchanged, and
+    `merge.merge` / `merge.unmerge` continue to work without special-casing the prefix.
+
+    Dtype is preserved: bool inputs (hard mergers) yield bool outputs; float inputs (STE proxies)
+    yield float outputs with the soft adjacency intact in the bottom-right block. `num_prefix=0`
+    is a no-op (returns the input unchanged).
+    """
+    if num_prefix == 0:
+        return source_matrix
+    *B, L, N = source_matrix.shape
+    out = source_matrix.new_zeros(*B, num_prefix + L, num_prefix + N)
+    eye = torch.eye(num_prefix, device=source_matrix.device, dtype=source_matrix.dtype)
+    out[..., :num_prefix, :num_prefix] = eye
+    out[..., num_prefix:, num_prefix:] = source_matrix
+    return out
+
+
 def _one_hot_source_matrix(assignment: torch.Tensor, L: int) -> torch.Tensor:
     """Convert (*B, N) per-token assignments in [0, L) into a (*B, L, N) boolean source matrix."""
     return torch.nn.functional.one_hot(assignment, num_classes=L).mT.bool()

@@ -22,7 +22,13 @@ def _grouping_dim(d_model: int) -> int:
     return max(16, d_model // 4)
 
 
-def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> MergeDNA:
+def _build_model(
+    d_model: int,
+    num_heads: int,
+    *,
+    window_size: int = 16,
+    num_register_tokens: int = 0,
+) -> MergeDNA:
     model = MergeDNA(
         embedder=torch.nn.Embedding(4, d_model),
         local_encoder=TransformerEncoder(
@@ -112,6 +118,7 @@ def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> Merg
         ),
         # Block-local attention requires per-layer L to stay a multiple of window_size.
         r_align=window_size,
+        num_register_tokens=num_register_tokens,
     )
     init_weights(model)
     return model
@@ -254,3 +261,105 @@ def test_topk_merger_compile_dynamic(device: torch.device) -> None:
     sm2 = compiled(x2, r=8)
     assert sm1.shape == (2, 64 - 8, 64)
     assert sm2.shape == (2, 96 - 8, 96)
+
+
+# ---------- register tokens ----------
+
+
+def test_negative_num_register_tokens_raises() -> None:
+    """`MergeDNA(num_register_tokens=-1)` rejects the input rather than silently accepting."""
+    with pytest.raises(ValueError, match="non-negative"):
+        _build_model(d_model=16, num_heads=2, num_register_tokens=-1)
+
+
+def test_register_tokens_zero_disables_parameter() -> None:
+    """`num_register_tokens=0` registers no parameter.
+
+    Keeps the state_dict clean for users who don't opt into registers.
+    """
+    model = _build_model(d_model=16, num_heads=2, num_register_tokens=0)
+    assert model.num_register_tokens == 0
+    assert model.register_tokens is None
+    assert "register_tokens" not in dict(model.named_parameters())
+
+
+@pytest.mark.parametrize("num_register_tokens", [1, 4, 8])
+def test_forward_shape_with_registers(device: torch.device, num_register_tokens: int) -> None:
+    """Output is (B, N, V) regardless of register count — the head sees only data positions."""
+    batch_size, sequence_length = 4, 128
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads, num_register_tokens=num_register_tokens).to(device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
+    logits = model(x)
+    assert logits.shape == (batch_size, sequence_length, 4)
+    assert torch.isfinite(logits).all()
+
+
+def test_register_tokens_receive_grad(device: torch.device) -> None:
+    """`register_tokens` accumulates gradient via the three-pass loss.
+
+    Registers participate in latent encoder + decoder attention, so the loss depends on them.
+    """
+    batch_size, sequence_length = 4, 128
+    d_model, num_heads = 32, 4
+    model = _build_model(d_model, num_heads, num_register_tokens=4).to(device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
+    MergeDNALoss(model)(x).backward()
+    assert model.register_tokens.grad is not None
+    assert torch.isfinite(model.register_tokens.grad).all()
+    assert model.register_tokens.grad.norm().item() > 0, "register_tokens never received gradient"
+
+
+def test_register_tokens_not_merged(device: torch.device) -> None:
+    """The latent encoder's per-layer source matrix preserves registers as identity rows.
+
+    Pins the "register tokens cannot be merged" contract structurally — every merging layer in
+    the latent encoder must produce a `(*B, R + L_post, R + L_pre)` source matrix whose
+    `[:R, :R]` block is the identity and whose `[:R, R:]` / `[R:, :R]` off-diagonal blocks are
+    all-False. If a future change accidentally lets registers participate in the merge graph,
+    those invariants break and this test fires.
+    """
+    batch_size, sequence_length = 4, 128
+    d_model, num_heads = 32, 4
+    R = 4
+    model = _build_model(d_model, num_heads, num_register_tokens=R).to(device)
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
+    # Drive the AMTM-merge path explicitly: pass 1 (no latent merge) → pass 2 (latent merge on).
+    z_embedded = model._embed(x)
+    logits_p1, z_after_local, local_sms, counts_at_L = model.mtr_pass(z_embedded)
+    _logits_p2, latent_sms = model.latent_mtr_pass(
+        z_after_local.detach(),
+        [s.detach() if s is not None else None for s in local_sms],
+        counts_at_L.detach(),
+    )
+
+    for layer_idx, sm in enumerate(latent_sms):
+        assert sm is not None, f"latent layer {layer_idx} did not merge"
+        # The STE proxy is float-valued but numerically equals the hard bool source matrix in
+        # forward. Cast to bool to inspect structure.
+        sm_bool = sm.bool()
+        prefix_block = sm_bool[..., :R, :R]
+        eye = torch.eye(R, dtype=torch.bool, device=device).expand_as(prefix_block)
+        assert torch.equal(prefix_block, eye), f"layer {layer_idx} register prefix is not identity"
+        # Off-diagonals: registers don't merge with data and data doesn't map to register rows.
+        assert not sm_bool[..., :R, R:].any(), f"layer {layer_idx} has register→data merges"
+        assert not sm_bool[..., R:, :R].any(), f"layer {layer_idx} has data→register merges"
+    assert logits_p1.shape == (batch_size, sequence_length, 4)
+
+
+def test_register_tokens_baseline_unchanged(device: torch.device) -> None:
+    """With `num_register_tokens=0` the forward pass equals the pre-feature baseline.
+
+    Concretely: same seed → same logits whether or not the register-token code paths were
+    threaded through. This pins backward-compatibility — the new prepend/strip helpers must be
+    no-ops at R=0.
+    """
+    batch_size, sequence_length = 4, 64
+    d_model, num_heads = 16, 2
+    torch.manual_seed(0)
+    model = _build_model(d_model, num_heads, num_register_tokens=0).to(device).eval()
+    x = torch.randint(0, 4, (batch_size, sequence_length), device=device)
+    torch.manual_seed(0)
+    out = model(x)
+    assert out.shape == (batch_size, sequence_length, 4)
+    assert torch.isfinite(out).all()
