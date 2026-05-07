@@ -47,7 +47,19 @@ def soft_grouping(
     near 1.0 for `(1 − mass).log()` (the suppression step pushes mass close to 1, and BF16
     rounds `1 − 1e-3` to 1 → log produces -inf → NaN). Result is cast back to the input dtype.
 
-    `tau = 0.1`, `prescale = 0.1` are DTEM's defaults (https://arxiv.org/pdf/2412.10569 §4.1).
+    `(prescale, tau) = (0.1, 0.1)` reparameterizes DTEM's released `(tau1, tau2)` defaults.
+    DTEM's released code (https://github.com/movinghoon/dtem; `dtem/dtem.py:113-148`,
+    `train.py:57-59`) uses two temperatures: `tau1=0.1` applied once before the loop and
+    `tau2=0.1` applied each iteration. The local recurrence is algebraically equivalent
+    when `tau = tau2` and `prescale = 1/tau1` (so log-suppression terms enter with the
+    same magnitude per iteration). At our defaults the first-iteration softmax sees
+    `1·scores`; at DTEM's defaults it would see `100·scores` — a sharpness gap that
+    materially changes the relaxation. We default to the smoother end of that range.
+
+    DTEM's released code also applies a hard top-`k2=3` pre-mask per A-row before this
+    loop (`dtem.py:120-121`) so the relaxation operates on a `(Sa, 3)` plane; we operate
+    on the full `(Sa, Sb)` plane. Neither `tau1`, `tau2`, nor `k2` is in DTEM §4.1 of
+    the paper — those are release-code defaults.
     """
     if r <= 0:
         return torch.zeros_like(scores)
