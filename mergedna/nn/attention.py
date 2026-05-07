@@ -126,17 +126,18 @@ class MultiHeadSelfAttention(torch.nn.Module):
         return self.embed_dim // self.num_heads
 
     def reset_parameters(self) -> None:
-        """Initialize Q and K projection weights for variance-preserving attention.
+        """Override the Q and K projections with variance-preserving init.
 
-        Uses a normal distribution with std = sqrt(2 / (fan_in + fan_out)) where
-        fan_in is the embedding dimension and fan_out is the per-head dimension.
-        The weights are laid out in qkv_proj with (3, num_heads, head_dim) along the
-        output dimension, so we reshape and target Q (index 0) and K (index 1).
+        `init_weights` applies the GPT-2 / BERT standard truncated `N(0, 0.02)` to all Linear
+        weights as the leaf-level pass; this method runs at the parent (MHSA) level afterwards
+        and re-inits Q and K specifically to `N(0, sqrt(2 / (D + E_h)))` — Glorot/Xavier with
+        the dot-product-attention scaling. V, `out_proj`, and biases keep the leaf defaults.
 
         Reference: https://pi-tau.github.io/posts/transformer/#multi-head-attention-layer
         """
-        # NOTE: this hasn't been tested when qkv_proj.weight is a DTensor.
         std = math.sqrt(2 / (self.embed_dim + self.head_dim))
+        # qkv_proj.weight is laid out (3, num_heads, head_dim, embed_dim) along the output dim.
+        # Reshape and target Q (index 0) and K (index 1) only; V (index 2) stays as the leaf init.
         weight = self.qkv_proj.weight.view(3, self.num_heads, self.head_dim, self.embed_dim)
         torch.nn.init.normal_(weight[0], std=std)  # Q
         torch.nn.init.normal_(weight[1], std=std)  # K

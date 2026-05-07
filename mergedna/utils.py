@@ -21,29 +21,57 @@ class SinusoidalPE(torch.nn.Module):
         i_half = torch.arange(d_model // 2, device=device, dtype=dtype)  # (D/2,)
         inv_freq = 10_000.0 ** (-2.0 * i_half / d_model)  # (D/2,)
         angles = pos * inv_freq  # (S, D/2)
-        pe = torch.empty(seq_len, d_model, device=device, dtype=dtype)
-        pe[:, 0::2] = angles.sin()
-        pe[:, 1::2] = angles.cos()
-        return pe
+        # Interleave sin/cos along the last dim: (S, D/2, 2) → (S, D). Avoids the strided
+        # slice-assigns into an uninitialized buffer that the previous `torch.empty + pe[:, 0::2]=`
+        # path used (graph-break hazard under torch.compile).
+        return torch.stack([angles.sin(), angles.cos()], dim=-1).flatten(-2)
 
 
 def init_weights(module: torch.nn.Module) -> None:
-    """Initialize every parameter in `module`'s tree by calling `reset_parameters` post-order.
+    """Initialize every parameter in `module`'s tree with transformer-pretraining defaults.
 
-    Convention: each module is responsible for its **own** parameters and any `torch.nn.*`
-    children whose default init it wants to override. PyTorch's built-in modules (`nn.Linear`,
-    `nn.Embedding`, etc.) already have `reset_parameters`; our custom modules expose one when
-    they have direct `nn.Parameter`s in their immediate scope or want to override a child's
-    default init (e.g. `MergeDNA` overrides `embedder.weight`'s default `N(0, 1)`).
+    Walks `module.apply(...)` once. For every visited submodule:
 
-    The walk is post-order via `nn.Module.apply` — children's defaults run first, then a parent's
-    `reset_parameters` runs and can override them. Modules without `reset_parameters` are
-    skipped.
+    1. **Leaf parametric modules** (`nn.Linear`, `nn.Embedding`, `nn.LayerNorm`, `nn.RMSNorm`)
+       get the GPT-2 / BERT / LLaMA standard init — truncated normal `N(0, 0.02)` on weights,
+       zero on biases, `1.0` on norm scales. PyTorch's defaults (Kaiming-uniform on Linear,
+       `N(0, 1)` on Embedding) aren't great for transformer pretraining; this overrides them.
+    2. **Other modules** with a `reset_parameters` method get it called — that's the seam for
+       custom inits (e.g. `MergeDNA.reset_parameters` fills `mask_embedding`).
+
+    `apply` is post-order, so children run first and parents' `reset_parameters` can still
+    override leaf inits if they want — this is how, e.g., `MergeDNA` could choose a different
+    init for `embedder.weight` without touching the walker.
     """
+    _StandardLeaf = torch.nn.Linear | torch.nn.Embedding | torch.nn.LayerNorm | torch.nn.RMSNorm
 
-    def _call(m: torch.nn.Module) -> None:
+    @torch.no_grad()
+    def _step(m: torch.nn.Module) -> None:
+        if isinstance(m, _StandardLeaf):
+            _apply_transformer_default(m)
+            return  # don't also call Linear's Kaiming-uniform reset_parameters
         reset = getattr(m, "reset_parameters", None)
         if callable(reset):
             reset()
 
-    module.apply(_call)
+    module.apply(_step)
+
+
+@torch.no_grad()
+def _apply_transformer_default(module: torch.nn.Module) -> None:
+    """Apply the GPT-2 / BERT / LLaMA standard init to a single leaf parametric module.
+
+    Linear / Embedding weights: truncated normal `N(0, 0.02)` clipped at ±2σ.
+    Linear biases: 0.
+    LayerNorm / RMSNorm scale: 1; bias (LayerNorm only): 0.
+    """
+    if isinstance(module, torch.nn.Linear | torch.nn.Embedding):
+        torch.nn.init.trunc_normal_(module.weight, mean=0.0, std=0.02, a=-0.04, b=0.04)
+        if isinstance(module, torch.nn.Linear) and module.bias is not None:
+            torch.nn.init.zeros_(module.bias)
+    elif isinstance(module, torch.nn.LayerNorm | torch.nn.RMSNorm):
+        if module.weight is not None:
+            torch.nn.init.ones_(module.weight)
+        bias = getattr(module, "bias", None)  # RMSNorm has no bias; LayerNorm may
+        if bias is not None:
+            torch.nn.init.zeros_(bias)

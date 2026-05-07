@@ -1,6 +1,5 @@
 """The full MergeDNA model: local encoder -> latent encoder -> latent decoder -> local decoder."""
 
-import math
 from collections.abc import Sequence
 
 import torch
@@ -39,10 +38,12 @@ class MergeDNA(torch.nn.Module):
         value. Defaults to 1 (no alignment). Set to the local encoder's window size when its
         attention is block-local — `BlockLocalSelfAttention` requires `S % window_size == 0`.
 
-        After construction, call `mergedna.utils.init_weights(model)` to apply this module's
-        and every submodule's `reset_parameters` overrides (Xavier-style Q/K in MHSA, narrow
-        embedder init here, etc.). Without that call, parameters fall back to PyTorch's per-
-        module defaults, which is fine for many cases but skips the documented overrides.
+        After construction, call `mergedna.utils.init_weights(model)` to apply transformer-
+        pretraining-standard init (truncated normal `N(0, 0.02)` on Linear/Embedding weights,
+        zeros on Linear biases, ones on RMSNorm/LayerNorm scales) plus any module-specific
+        overrides via `reset_parameters`. Without that call, parameters fall back to PyTorch's
+        per-module defaults (Kaiming-uniform on Linear, `N(0, 1)` on Embedding) which are
+        suboptimal for transformer pretraining.
         """
         super().__init__()
         self.embedder = embedder
@@ -59,16 +60,13 @@ class MergeDNA(torch.nn.Module):
         self.mask_embedding = torch.nn.Parameter(torch.empty(embedder.embedding_dim))
 
     def reset_parameters(self) -> None:
-        """Initialize this module's own parameters and override `embedder.weight`'s default.
+        """Initialize this module's own parameters.
 
-        - `mask_embedding`: `N(0, 1/√D)`. Direct parameter of this module.
-        - `embedder.weight`: `N(0, 1/√D)` — overrides `nn.Embedding`'s `N(0, 1)` default,
-          which is too wide for transformer-scale features.
+        `mask_embedding` is owned directly by `MergeDNA`. It's filled with truncated normal
+        `N(0, 0.02)` to match the GPT-2 / BERT / LLaMA standard `init_weights` applies to all
+        `nn.Linear`/`nn.Embedding` modules in the tree (including `self.embedder`).
         """
-        d_model = self.embedder.embedding_dim
-        std = 1.0 / math.sqrt(d_model)
-        torch.nn.init.normal_(self.mask_embedding, mean=0.0, std=std)
-        torch.nn.init.normal_(self.embedder.weight, mean=0.0, std=std)
+        torch.nn.init.trunc_normal_(self.mask_embedding, mean=0.0, std=0.02, a=-0.04, b=0.04)
 
     def _embed(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         # x: (B, N) int; mask: (B, N) bool with True = masked.

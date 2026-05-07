@@ -1,7 +1,5 @@
 """Unit tests for `mergedna.utils`."""
 
-import math
-
 import torch
 from mergedna.utils import SinusoidalPE, init_weights
 
@@ -112,18 +110,18 @@ class TestMergeDNAResetParameters:
         )
 
     def test_overrides_embedder_default(self):
-        # nn.Embedding default init is N(0, 1) → empirical std ≈ 1.0. We override to N(0, 1/√D);
-        # at D=32, std ≈ 0.177. After init_weights, embedder.weight should have std « 1.0.
+        # nn.Embedding default init is N(0, 1) → empirical std ≈ 1.0. `init_weights` applies
+        # the GPT-2 / BERT standard, truncated normal N(0, 0.02). After init_weights,
+        # embedder.weight should have std ≈ 0.02, certainly « 1.0.
         d_model = 32
         torch.manual_seed(0)
         model = self._build_tiny_model(d_model=d_model)
         init_weights(model)
         std = model.embedder.weight.std().item()
-        expected = 1.0 / math.sqrt(d_model)
-        # Loose bound: empirical std on a 4×32 sample is noisy. Just confirm we're well below
-        # nn.Embedding's default and within ~3x of the expected value.
-        assert std < 0.5, f"embedder.weight std {std} suggests default N(0, 1) wasn't overridden"
-        assert expected / 3 < std < expected * 3
+        # Loose bound: empirical std on a 4×32 sample is noisy. Confirm we're well below
+        # nn.Embedding's default and within ~3x of the 0.02 target.
+        assert std < 0.1, f"embedder.weight std {std} suggests default N(0, 1) wasn't overridden"
+        assert 0.02 / 3 < std < 0.02 * 3
 
     def test_inits_mask_embedding(self):
         d_model = 32
