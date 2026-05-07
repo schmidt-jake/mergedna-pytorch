@@ -37,7 +37,7 @@ def _build_model(
                 # https://arxiv.org/pdf/2511.14806 §3). Wraps plain SDPA-based MHSA.
                 attention=BlockLocalSelfAttention(
                     MultiHeadSelfAttention(
-                        qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                        qkv_proj=torch.nn.Sequential(torch.nn.RMSNorm(d_model), torch.nn.Linear(d_model, d_model * 3)),
                         num_heads=num_heads,
                         out_proj=torch.nn.Linear(d_model, d_model),
                     ),
@@ -62,7 +62,7 @@ def _build_model(
         latent_encoder=TransformerEncoder(
             TransformerEncoderLayer(
                 attention=MultiHeadSelfAttention(
-                    qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                    qkv_proj=torch.nn.Sequential(torch.nn.RMSNorm(d_model), torch.nn.Linear(d_model, d_model * 3)),
                     num_heads=num_heads,
                     out_proj=torch.nn.Linear(d_model, d_model),
                 ),
@@ -82,7 +82,7 @@ def _build_model(
         latent_decoder=TransformerDecoder(
             TransformerDecoderLayer(
                 attention=MultiHeadSelfAttention(
-                    qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                    qkv_proj=torch.nn.Sequential(torch.nn.RMSNorm(d_model), torch.nn.Linear(d_model, d_model * 3)),
                     num_heads=num_heads,
                     out_proj=torch.nn.Linear(d_model, d_model),
                 ),
@@ -101,7 +101,7 @@ def _build_model(
                 # (MergeDNA https://arxiv.org/pdf/2511.14806 §3).
                 attention=BlockLocalSelfAttention(
                     MultiHeadSelfAttention(
-                        qkv_proj=torch.nn.Linear(d_model, d_model * 3),
+                        qkv_proj=torch.nn.Sequential(torch.nn.RMSNorm(d_model), torch.nn.Linear(d_model, d_model * 3)),
                         num_heads=num_heads,
                         out_proj=torch.nn.Linear(d_model, d_model),
                     ),

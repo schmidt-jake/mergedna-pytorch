@@ -7,7 +7,7 @@ A PyTorch implementation of [MergeDNA](https://arxiv.org/pdf/2511.14806), masked
 1. `make init` installs the project dependencies
 1. `make tests` runs the tests
 1. `make test-data` downloads a small amount of real DNA data for running the E2E test
-1. `uv run pytest tests -m slow -k test_overfit_batch` runs the E2E test that "proves" the implementation can "learn" (well, memorize) real DNA
+1. `uv run pytest tests -m slow -k test_overfit_batch` sanity-checks the model can at least memorize real DNA
 
 ## Design decisions
 
@@ -15,7 +15,7 @@ Not all design choices were spelled out in the paper, so this repo makes some in
 
 - NYI
 
-## Extending ideas
+## Extending ideas (NYI)
 
 - RoPE/ALiBi support
 - autoregressive modeling (next token prediction) option (for e.g. sequence generation)

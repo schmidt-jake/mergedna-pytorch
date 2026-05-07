@@ -65,13 +65,12 @@ class BlockLocalSelfAttention(torch.nn.Module):
         return out_flat.unflatten(0, (*B, num_windows)).flatten(-3, -2)  # back to (B..., S, D)
 
 
-
 class MultiHeadSelfAttention(torch.nn.Module):
     """Self-attention module with optional QK normalization and pluggable attention function."""
 
     def __init__(
         self,
-        qkv_proj: torch.nn.Linear,
+        qkv_proj: torch.nn.Module,
         num_heads: int,
         out_proj: torch.nn.Module,
         q_norm: torch.nn.Module | None = None,
@@ -82,9 +81,12 @@ class MultiHeadSelfAttention(torch.nn.Module):
         dropout: float = 0.0,
     ):
         super().__init__()
-        if qkv_proj.weight.size(0) != qkv_proj.weight.size(1) * 3:
-            raise ValueError(f"The QKV projection has incorrect shape: {qkv_proj.weight.shape=}")
         self.qkv_proj = qkv_proj
+        qkv_linear = self._qkv_linear
+        if qkv_linear.weight.size(0) != qkv_linear.weight.size(1) * 3:
+            raise ValueError(
+                f"The QKV projection has incorrect shape: {qkv_linear.weight.shape=}"
+            )
         self.num_heads = num_heads
         self.attention = attention
         # Names of kwargs the attention fn accepts; lets callers blindly pass extras (e.g.
@@ -102,9 +104,27 @@ class MultiHeadSelfAttention(torch.nn.Module):
         self.dropout = torch.nn.Dropout(dropout)
 
     @property
+    def _qkv_linear(self) -> torch.nn.Linear:
+        """The inner `nn.Linear` of `qkv_proj`, used for shape introspection and Q/K re-init.
+
+        `qkv_proj` may be an `nn.Linear` directly, or a small container (e.g. an `nn.Sequential`
+        of a Pre-LN `RMSNorm` followed by the projection). We walk the module tree to locate the
+        unique `nn.Linear` and reject ambiguous cases.
+        """
+        if isinstance(self.qkv_proj, torch.nn.Linear):
+            return self.qkv_proj
+        linears = [m for m in self.qkv_proj.modules() if isinstance(m, torch.nn.Linear)]
+        if len(linears) != 1:
+            raise ValueError(
+                f"qkv_proj must contain exactly one nn.Linear, found {len(linears)}: "
+                f"{self.qkv_proj}"
+            )
+        return linears[0]
+
+    @property
     def embed_dim(self) -> int:
         """Total embedding dimension inferred from the QKV projection weight."""
-        return self.qkv_proj.weight.size(1)
+        return self._qkv_linear.weight.size(1)
 
     @property
     def head_dim(self) -> int:
@@ -124,7 +144,7 @@ class MultiHeadSelfAttention(torch.nn.Module):
         std = math.sqrt(2 / (self.embed_dim + self.head_dim))
         # qkv_proj.weight is laid out (3, num_heads, head_dim, embed_dim) along the output dim.
         # Reshape and target Q (index 0) and K (index 1) only; V (index 2) stays as the leaf init.
-        weight = self.qkv_proj.weight.view(3, self.num_heads, self.head_dim, self.embed_dim)
+        weight = self._qkv_linear.weight.view(3, self.num_heads, self.head_dim, self.embed_dim)
         torch.nn.init.normal_(weight[0], std=std)  # Q
         torch.nn.init.normal_(weight[1], std=std)  # K
 
