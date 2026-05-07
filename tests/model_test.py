@@ -1,7 +1,7 @@
 import pytest
 import torch
 from mergedna.model import MergeDNA
-from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention, proportional_sdpa
+from mergedna.nn.attention import BlockLocalSelfAttention, MultiHeadSelfAttention
 from mergedna.nn.soft_merge import LocalSoftSTE, SoftBipartiteSTE
 from mergedna.nn.transformer import (
     TransformerDecoder,
@@ -58,7 +58,6 @@ def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> Merg
                     qkv_proj=torch.nn.Linear(d_model, d_model * 3),
                     num_heads=num_heads,
                     out_proj=torch.nn.Linear(d_model, d_model),
-                    attention=proportional_sdpa,
                 ),
                 # `SoftBipartiteSTE` mirrors `LocalSoftSTE` for the latent encoder's pass-2 global
                 # ToMe step — gives the latent merge_proj a gradient through DTEM soft grouping.
@@ -79,7 +78,6 @@ def _build_model(d_model: int, num_heads: int, *, window_size: int = 16) -> Merg
                     qkv_proj=torch.nn.Linear(d_model, d_model * 3),
                     num_heads=num_heads,
                     out_proj=torch.nn.Linear(d_model, d_model),
-                    attention=proportional_sdpa,
                 ),
                 mlp=torch.nn.Sequential(
                     torch.nn.RMSNorm(d_model),

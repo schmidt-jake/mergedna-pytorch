@@ -24,11 +24,11 @@ class BlockLocalSelfAttention(torch.nn.Module):
     per window. No attention mask required, and compute is O(S·W) instead of the O(S²) a
     block-diagonal-mask path would incur.
 
-    Composition over inheritance. Other kwargs (e.g. `counts` for `proportional_sdpa`) pass
-    through after a matching reshape so per-token side-channels stay aligned with the windowed
-    sequence. Trailing partial windows are not supported — sequence length must be divisible by
-    `window_size` (callers using variable-rate compression should size their merger schedule so
-    the post-merge length stays a multiple of W).
+    Composition over inheritance. Per-token kwargs (e.g. `counts: (B..., S)`) and SDPA-shape
+    masks (e.g. `attn_mask: (B..., 1, 1, S)`) pass through after a matching reshape so per-token
+    side-channels stay aligned with the windowed sequence. Trailing partial windows are not
+    supported — sequence length must be divisible by `window_size` (callers using variable-rate
+    compression should size their merger schedule so the post-merge length stays a multiple of W).
     """
 
     def __init__(self, attention: torch.nn.Module, window_size: int) -> None:
@@ -41,44 +41,29 @@ class BlockLocalSelfAttention(torch.nn.Module):
         W = self.window_size
         if S % W != 0:
             raise ValueError(f"sequence length {S} must be divisible by window_size {W}")
+        n_leading = len(B)
+        num_windows = S // W
         # (B..., S, D) -> (B..., num_windows, W, D) -> ((B...)*num_windows, W, D).
-        x_win = x.unflatten(-2, (-1, W))
+        x_win = x.unflatten(-2, (num_windows, W))
         x_flat = x_win.flatten(0, -3)  # collapse (B..., num_windows) into a single batch axis
-        # Reshape any per-token kwargs (e.g. `counts`: (B..., S)) the same way so positional
-        # alignment is preserved per-window. Side-channel kwargs the wrapped attention can't
-        # consume are dropped by `MultiHeadSelfAttention` already.
+        # Reshape any per-token kwarg whose last dim equals S the same way so positional alignment
+        # is preserved per-window. Handles both (B..., S) shapes (e.g. `counts`) and higher-rank
+        # SDPA-mask shapes (B..., Hq, Sq, S): unflatten(-1, (num_windows, W)) puts num_windows at
+        # position dim-2; we move it to be adjacent to the leading batch dims so the flatten
+        # collapses (B..., num_windows) without disturbing the broadcast-singleton head/query dims.
         flat_kwargs = {}
         for key, value in attn_kwargs.items():
-            if isinstance(value, torch.Tensor) and value.dim() >= 1 and value.size(-1) == S:
-                flat_kwargs[key] = value.unflatten(-1, (-1, W)).flatten(0, -2)
+            if isinstance(value, torch.Tensor) and value.size(-1) == S:
+                v = value.unflatten(-1, (num_windows, W))
+                nw_pos = v.dim() - 2
+                if nw_pos != n_leading:
+                    v = v.movedim(nw_pos, n_leading)
+                flat_kwargs[key] = v.flatten(0, n_leading)
             else:
                 flat_kwargs[key] = value
         out_flat = self.attention(x_flat, **flat_kwargs)  # ((B...)*num_windows, W, D)
-        return out_flat.unflatten(0, (*B, S // W)).flatten(-3, -2)  # back to (B..., S, D)
+        return out_flat.unflatten(0, (*B, num_windows)).flatten(-3, -2)  # back to (B..., S, D)
 
-
-def proportional_sdpa(
-    q: torch.Tensor,  # (..., Hq, Sq, Eq)
-    k: torch.Tensor,  # (..., Hkv, Skv, Eq)
-    v: torch.Tensor,  # (..., Hkv, Skv, Ev)
-    counts: torch.Tensor | None = None,  # (..., Skv); None = no merging history (ones).
-    scale: float | None = None,
-) -> torch.Tensor:
-    """Proportional attention kernel from ToMe.
-
-    `counts[..., j]` is how many original tokens have been merged into key/value position `j`;
-    proportional attention adds `log(counts)` to the pre-softmax logits to compensate. When
-    `counts` is `None` (e.g. attention before any merging has happened), this reduces to standard
-    scaled dot-product attention.
-    """
-    if scale is None:
-        scale = math.sqrt(q.size(-1))
-    logits = (q @ k.mT) / scale  # (..., H, Sq, Skv)
-    if counts is not None:
-        # counts: (..., Skv) -> broadcast over the head and query-position axes.
-        logits = logits + counts[..., None, None, :].log()
-    scores = logits.softmax(dim=-1)
-    return scores @ v
 
 
 class MultiHeadSelfAttention(torch.nn.Module):
@@ -102,8 +87,9 @@ class MultiHeadSelfAttention(torch.nn.Module):
         self.qkv_proj = qkv_proj
         self.num_heads = num_heads
         self.attention = attention
-        # Names of kwargs the attention fn accepts; lets callers blindly pass extras (e.g. `counts`
-        # for proportional_sdpa) and have us drop ones the underlying attention can't consume.
+        # Names of kwargs the attention fn accepts; lets callers blindly pass extras (e.g.
+        # `counts` from `TransformerEncoder`'s proportional-attention thread) and have us drop
+        # ones the underlying attention can't consume (e.g. SDPA doesn't accept `counts`).
         try:
             self._attn_param_names = frozenset(inspect.signature(attention).parameters)
         except (ValueError, TypeError):

@@ -101,6 +101,12 @@ class TransformerEncoder(torch.nn.Module):
         to ones. The final cumulative `counts` is returned so the next module can continue the
         chain.
 
+        Per-layer we build the proportional-attention bias `attn_mask = log(counts)` once and pass
+        it through `attn_kwargs`; SDPA adds it pre-softmax. With initial counts = 1 the bias is
+        zero (a no-op for the first encoder), and after each merge the cumulative counts re-shape
+        the bias to match the new per-token sizes. Attention fns that don't accept `attn_mask`
+        (none in this codebase) would have it filtered out by `MultiHeadSelfAttention`.
+
         `r_schedule` is an optional per-layer list of merge-reduction counts; when set, layer
         `l` calls its merger with `r=r_schedule[l]`. Mergers without an `r=` kwarg are
         unaffected. Length must equal the number of layers.
@@ -113,7 +119,16 @@ class TransformerEncoder(torch.nn.Module):
         source_matrices: list[torch.Tensor | None] = []
         for layer_idx, layer in enumerate(self.layers):
             merger_r = r_schedule[layer_idx] if r_schedule is not None else None
-            x, source_matrix = layer(x, counts=counts, merge_tokens=merge_tokens, merger_r=merger_r, **attn_kwargs)
+            # Proportional-attention bias from cumulative counts; broadcast over (head, query) axes.
+            attn_mask = counts[..., None, None, :].log().to(x.dtype)
+            x, source_matrix = layer(
+                x,
+                counts=counts,
+                attn_mask=attn_mask,
+                merge_tokens=merge_tokens,
+                merger_r=merger_r,
+                **attn_kwargs,
+            )
             source_matrices.append(source_matrix)
             # After this layer's merge, each output token represents the sum of its sources' counts.
             # When merging is disabled, `source_matrix` is None and counts pass through unchanged.
@@ -149,11 +164,16 @@ class TransformerDecoder(torch.nn.Module):
         `source_matrix.sum(-1)`. Caller passes `counts` explicitly when the cumulative size is
         determined by upstream modules (e.g. the latent decoder, where each K-token represents
         many original N-positions, not just `S_latent.sum(-1)` L-tokens).
+
+        We build `attn_mask = log(counts)` once and pass through `attn_kwargs`; SDPA adds it
+        pre-softmax (ToMe proportional attention).
         """
         if counts is None and source_matrix is not None:
             counts = source_matrix.float().sum(dim=-1).to(x.dtype)  # (*B, L_in)
         if counts is not None:
-            attn_kwargs = {**attn_kwargs, "counts": counts}
+            # Broadcast over (head, query) axes; L_in is the kv-length seen by self-attention here.
+            attn_mask = counts[..., None, None, :].log().to(x.dtype)
+            attn_kwargs = {**attn_kwargs, "counts": counts, "attn_mask": attn_mask}
         for layer in self.layers:
             x = layer(x, **attn_kwargs)
         x = merge.unmerge(x, source_matrix)
