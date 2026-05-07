@@ -7,7 +7,6 @@ without dragging the pre-training objective along.
 """
 
 import torch
-import torch.nn.functional as F
 
 from mergedna import sampling
 from mergedna.model import MergeDNA
@@ -40,6 +39,7 @@ class MergeDNALoss(torch.nn.Module):
         self.model = model
         self.lambda_latent = lambda_latent
         self.mask_ratio = mask_ratio
+        self.xent = torch.nn.CrossEntropyLoss()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         targets = x.long()  # F.cross_entropy rejects int32.
@@ -48,35 +48,25 @@ class MergeDNALoss(torch.nn.Module):
         z_embedded = self.model._embed(x)
         n = z_embedded.size(-2)
         num_local_layers = len(getattr(self.model.local_encoder, "layers", []))
-        target_l = sampling.sample_compression_target_l(
-            n, align=self.model.r_align, device=z_embedded.device
-        )
-        r_schedule = sampling.uniform_r_schedule(
-            n, target_l, num_layers=num_local_layers, align=self.model.r_align
-        )
+        target_l = sampling.sample_compression_target_l(n, align=self.model.r_align, device=z_embedded.device)
+        r_schedule = sampling.uniform_r_schedule(n, target_l, num_layers=num_local_layers, align=self.model.r_align)
 
         # Pass 1: L_MTR. Trains the full network including φ (the local merger).
-        logits_p1, z_after_local, local_sms, counts_at_L = self.model.mtr_pass(
-            z_embedded, r_schedule=r_schedule
-        )
+        logits_p1, z_after_local, local_sms, counts_at_L = self.model.mtr_pass(z_embedded, r_schedule=r_schedule)
         # logits_p1: (B, N, V); F.cross_entropy expects (B, V, N) for the (B, N) targets layout.
-        loss_mtr = F.cross_entropy(logits_p1.mT, targets)
+        loss_mtr = self.xent(logits_p1.mT, targets)
 
         # Pass 2: L'_MTR — detach pass-1 outputs to enforce θ\{φ} (gradient does not flow back
         # into the local encoder / merger via this term).
-        local_sms_det: list[torch.Tensor | None] = [
-            s.detach() if s is not None else None for s in local_sms
-        ]
-        logits_p2, latent_sms = self.model.latent_mtr_pass(
-            z_after_local.detach(), local_sms_det, counts_at_L.detach()
-        )
-        loss_mtr_prime = F.cross_entropy(logits_p2.mT, targets)
+        local_sms_det: list[torch.Tensor | None] = [s.detach() if s is not None else None for s in local_sms]
+        logits_p2, latent_sms = self.model.latent_mtr_pass(z_after_local.detach(), local_sms_det, counts_at_L.detach())
+        loss_mtr_prime = self.xent(logits_p2.mT, targets)
 
         # Pass 3: L_AMTM. Reuses passes 1+2's source matrices to weight the mask.
         logits_p3, mask_n = self.model.amtm_pass(
             x, local_sms_det, latent_sms, mask_ratio=self.mask_ratio, r_schedule=r_schedule
         )
         # CE on masked positions only; (B, N, V)[mask_n] → (M, V), targets[mask_n] → (M,).
-        loss_amtm = F.cross_entropy(logits_p3[mask_n], targets[mask_n])
+        loss_amtm = self.xent(logits_p3[mask_n], targets[mask_n])
 
         return loss_mtr + self.lambda_latent * loss_mtr_prime + loss_amtm
